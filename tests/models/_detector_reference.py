@@ -23,6 +23,7 @@ from scipy.stats import t as student_t
 
 from non_local_detector import Environment
 from non_local_detector.likelihoods.common import RATE_EPS_HZ
+from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
     reference_log_position_kernel,
@@ -39,6 +40,9 @@ POSITION_TIME = np.arange(200) * DT
 POSITION = 6.0 + 5.5 * np.sin(np.pi * POSITION_TIME)
 TIME_EDGES = 1.0 + DT * np.arange(9)
 POSITION_STD = 2.0  # KDE bandwidth of position, cm
+# The balancing reference stops once its rows sum to the volumes to about
+# float64 rounding.
+BALANCED_ROW_SUM_STOP = {"rtol": 1e-14, "atol": 0.0}
 WAVEFORM_STD = 8.0  # KDE bandwidth of each waveform feature
 LOCAL_POSITION_STD = 2.0
 NO_SPIKE_RATE = 1.0  # Hz: high enough for No-Spike to hold mass in silent bins
@@ -47,16 +51,16 @@ DEFAULT_MOVEMENT_VAR = 6.0
 
 
 class Tolerance(NamedTuple):
-    """Float32 rounding allowed against the float64 reference.
+    """Bounds against the float64 reference, one per kind of output.
 
-    ``log_likelihood`` is absolute, in nats; ``rtol`` and ``atol`` apply to
-    probabilities, ``atol`` covering those far below one, whose rounding is
-    absolute; ``rtol`` also applies to the marginal log likelihood.
+    ``log_likelihood`` applies to the per-bin log likelihoods, ``probability``
+    to the posteriors and state probabilities, ``evidence`` to the marginal
+    log likelihood; each is an ``rtol``/``atol`` dict.
     """
 
-    log_likelihood: float
-    rtol: float
-    atol: float
+    log_likelihood: dict[str, float]
+    probability: dict[str, float]
+    evidence: dict[str, float]
 
 
 # Sorted spikes: the log likelihoods are O(10) nats and float32 holds them to
@@ -64,12 +68,18 @@ class Tolerance(NamedTuple):
 # the change in log likelihood, so it is float32-accurate to a few 1e-6
 # relative (measured: 2e-6). A composition mistake moves probabilities by
 # 1e-2 or more.
-SORTED_TOLERANCE = Tolerance(log_likelihood=1e-5, rtol=1e-5, atol=1e-6)
-# Clusterless KDE: the float32 scaled GEMM holds each spike's log intensity to
-# a few 1e-5 nats (measured: 1.8e-5 per bin; the estimator's own reference
-# tests allow 3e-5 to 1e-4), and the posterior inherits that relative error
-# (measured: 1.8e-5).
-CLUSTERLESS_TOLERANCE = Tolerance(log_likelihood=1e-4, rtol=5e-5, atol=5e-6)
+SORTED_TOLERANCE = Tolerance(
+    {"rtol": 0.0, "atol": 1e-5}, {"rtol": 1e-5, "atol": 1e-6}, FLOAT32_ROUNDING
+)
+# Clusterless KDE, model-level: the float32 scaled GEMM holds each spike's log
+# intensity to a few 1e-5 nats (measured: 1.8e-5 per bin; the estimator's own
+# reference tests allow 3e-5 to 1e-4), and the posterior inherits that
+# relative error (measured: 1.8e-5), past FLOAT32_ROUNDING.
+CLUSTERLESS_TOLERANCE = Tolerance(
+    log_likelihood={"rtol": 0.0, "atol": 1e-4},
+    probability={"rtol": 5e-5, "atol": 5e-6},
+    evidence={"rtol": 5e-5, "atol": 0.0},
+)
 
 
 # Every off-diagonal pair differs (P[i, j] != P[j, i]) and every initial
@@ -593,7 +603,7 @@ def balanced_kernel(kernel: np.ndarray, volumes: np.ndarray) -> np.ndarray:
         column_scale = volumes / (kernel.T @ row_scale)
         # Columns now sum to ``volumes`` exactly; stop when the rows do too.
         row_sums = row_scale * (kernel @ column_scale)
-        if np.allclose(row_sums, volumes, rtol=1e-14, atol=0.0):
+        if np.allclose(row_sums, volumes, **BALANCED_ROW_SUM_STOP):
             break
     balanced = row_scale[:, None] * kernel * column_scale[None, :]
     return balanced / volumes[:, None]
@@ -828,8 +838,7 @@ def assert_matches_reference(
     np.testing.assert_allclose(
         np.asarray(results.log_likelihood),
         log_likelihood,
-        rtol=0,
-        atol=tolerance.log_likelihood,
+        **tolerance.log_likelihood,
         err_msg=f"{label} log_likelihood",
     )
     probability_outputs = {
@@ -845,13 +854,12 @@ def assert_matches_reference(
         np.testing.assert_allclose(
             np.asarray(results[name]).reshape(expected.shape),
             expected,
-            rtol=tolerance.rtol,
-            atol=tolerance.atol,
+            **tolerance.probability,
             err_msg=f"{label} {name}",
         )
     np.testing.assert_allclose(
         results.attrs["marginal_log_likelihoods"][-1],
         reference["log_evidence"],
-        rtol=tolerance.rtol,
+        **tolerance.evidence,
         err_msg=f"{label} marginal_log_likelihoods",
     )

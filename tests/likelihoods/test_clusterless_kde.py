@@ -233,6 +233,10 @@ def one_feature_kde():
     return encoding, fit_mark_references(spike_marks, 1.0)
 
 
+# The trapezoid rule on an 801-point mark grid approximates the integral over marks.
+QUADRATURE_TOLERANCE = {"rtol": 1e-4, "atol": 1e-6}
+
+
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize(
     "tiling",
@@ -265,4 +269,4 @@ def test_kde_event_intensity_integrates_to_compensator(
     intensity = np.exp(np.asarray(events) - np.asarray(empty)) / np.diff(edges)[:, None]
     integrated = trapezoid(intensity, marks, axis=0)
     ground = -np.asarray(empty)[0] / np.diff(edges)[0]
-    np.testing.assert_allclose(integrated, ground, rtol=1e-4, atol=1e-6)
+    np.testing.assert_allclose(integrated, ground, **QUADRATURE_TOLERANCE)

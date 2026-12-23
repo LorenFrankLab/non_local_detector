@@ -8,6 +8,7 @@ from non_local_detector.likelihoods.clusterless_kde import log_gaussian_pdf
 from non_local_detector.likelihoods.common import (
     compute_log_mark_kernel_gemm,
 )
+from tests.conftest import FLOAT32_ROUNDING
 
 
 @pytest.fixture
@@ -57,7 +58,7 @@ def test_gemm_vs_loop_mark_kernel(synthetic_waveform_data):
 
     # Should be numerically equivalent
     assert logK_gemm.shape == logK_loop.shape
-    assert np.allclose(logK_gemm, logK_loop, rtol=1e-5, atol=1e-6), (
+    assert np.allclose(logK_gemm, logK_loop, **FLOAT32_ROUNDING), (
         f"GEMM and loop mark kernels differ: "
         f"max diff = {np.abs(logK_gemm - logK_loop).max()}, "
         f"mean diff = {np.abs(logK_gemm - logK_loop).mean()}"
@@ -98,7 +99,7 @@ def test_gemm_various_feature_dimensions():
                 sigma=std_d,
             )
 
-        assert np.allclose(logK_gemm, logK_loop, rtol=1e-5, atol=1e-6), (
+        assert np.allclose(logK_gemm, logK_loop, **FLOAT32_ROUNDING), (
             f"Failed for n_features={n_features}: "
             f"max diff = {np.abs(logK_gemm - logK_loop).max()}"
         )
@@ -159,7 +160,7 @@ def test_gemm_normalization_constant():
     logK_same = compute_log_mark_kernel_gemm(same_point, same_point, waveform_stds)
 
     # At identical points, ||x - y||^2 = 0, so logK = log_norm_const
-    assert np.allclose(logK_same[0, 0], expected_log_norm, rtol=1e-5, atol=1e-6), (
+    assert np.allclose(logK_same[0, 0], expected_log_norm, **FLOAT32_ROUNDING), (
         f"Normalization constant incorrect: "
         f"expected {expected_log_norm}, got {logK_same[0, 0]}"
     )

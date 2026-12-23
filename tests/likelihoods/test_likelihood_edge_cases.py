@@ -41,10 +41,18 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
     predict_sorted_spikes_kde_log_likelihood,
 )
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, assert_finite_allclose
 from tests.likelihoods._sorted_spikes_helpers import (
     poisson_log_likelihood_reference,
 )
 from tests.likelihoods.conftest import fit_registered_backends
+
+# Coefficient of variation of a place field that a 100 cm KDE bandwidth makes
+# near-uniform (measured 2.0e-7 and 1.4e-4; 0.014 at 10 cm).
+LARGE_BANDWIDTH_CV_MAX = 2e-3
+# Coefficient of variation of a GLM place field under l2_penalty=1e6 (measured
+# 2.8e-7; 0.19 at l2_penalty=1).
+STRONG_PENALTY_CV_MAX = 1e-4
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -205,7 +213,7 @@ def _assert_no_spike_closed_form(ll, env, summed_rate, n_decode=6):
     lo, hi = env.position_range[0]
     durations = np.diff(np.linspace(0.0, float(hi - lo), n_decode))
     expected = np.broadcast_to(-durations[:, None] * summed_rate, ll.shape)
-    np.testing.assert_allclose(np.asarray(ll), expected, rtol=1e-6, atol=0.0)
+    np.testing.assert_allclose(np.asarray(ll), expected, **FLOAT32_RELATIVE)
 
 
 def test_sorted_kde_zero_spikes_all_neurons():
@@ -218,7 +226,9 @@ def test_sorted_kde_zero_spikes_all_neurons():
     for mr in enc["mean_rates"]:
         assert mr == 0.0
     # Silent neurons sit at the (float32) rate floor.
-    np.testing.assert_allclose(np.asarray(enc["place_fields"]), RATE_EPS_HZ, rtol=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(enc["place_fields"]), RATE_EPS_HZ, **FLOAT32_RELATIVE
+    )
 
     ll = _predict_sorted_kde(enc, env, spike_times, t, pos)
     _assert_no_spike_closed_form(ll, env, 2 * RATE_EPS_HZ)
@@ -231,7 +241,9 @@ def test_sorted_glm_zero_spikes_all_neurons():
     enc, t, pos = _fit_sorted_glm(env, spike_times, n_time=101)
 
     # Silent neurons sit at the rate floor.
-    np.testing.assert_allclose(np.asarray(enc["place_fields"]), RATE_EPS_HZ, rtol=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(enc["place_fields"]), RATE_EPS_HZ, **FLOAT32_RELATIVE
+    )
 
     ll = _predict_sorted_glm(enc, env, spike_times, t, pos)
     _assert_no_spike_closed_form(ll, env, 2 * RATE_EPS_HZ)
@@ -443,7 +455,7 @@ def test_sorted_kde_very_large_bandwidth():
     # to 0.014 and position_std=1 up to 0.74.
     for i in range(pf.shape[0]):
         cv = float(jnp.std(pf[i]) / jnp.mean(pf[i]))
-        assert cv < 2e-3, (
+        assert cv < LARGE_BANDWIDTH_CV_MAX, (
             f"Neuron {i} place field not near-uniform with large bandwidth"
         )
 
@@ -604,7 +616,7 @@ def test_sorted_glm_high_l2_penalty():
         # variation 2.8e-7 (float32 noise); l2_penalty=1 gives 0.19 and
         # l2_penalty=1e-10 gives 1.5.
         cv = float(jnp.std(pf) / (jnp.mean(pf) + 1e-15))
-        assert cv < 1e-4
+        assert cv < STRONG_PENALTY_CV_MAX
 
 
 def test_sorted_glm_low_l2_penalty():
@@ -738,8 +750,7 @@ def test_clusterless_kde_extreme_waveform():
     expected = -dt[:, None] * ground_rate[None, :]
     expected[2] += np.logaddexp(log_intensity + np.log(dt[2]), log_background)
 
-    assert np.all(np.isfinite(ll))
-    np.testing.assert_allclose(ll, expected, rtol=1e-5, atol=1e-4)
+    assert_finite_allclose(ll, expected, FLOAT32_ROUNDING)
 
 
 def test_clusterless_gmm_extreme_waveform():
@@ -790,4 +801,4 @@ def test_sorted_kde_many_neurons_few_spikes():
     )
     # float32 vs float64: measured 3.4e-6 apart (|ll| up to 69); reversing the
     # neurons' place fields moves it by 48.
-    np.testing.assert_allclose(ll, expected, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(ll, expected, **FLOAT32_ROUNDING)

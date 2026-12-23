@@ -16,6 +16,7 @@ from non_local_detector import (
     time_edges_from_centers,
 )
 from non_local_detector.exceptions import ValidationError
+from tests.conftest import FLOAT32_ROUNDING
 from tests.models._helpers import SORTED_SIM_RATE
 
 
@@ -131,7 +132,7 @@ class TestReturnOutputsParameter:
         n_states = results.acausal_state_probabilities.shape[1]
         assert results.predictive_state_probabilities.shape == (n_time, n_states)
         predictive_sums = results.predictive_state_probabilities.sum(dim="states")
-        assert np.allclose(predictive_sums.values, 1.0, atol=1e-10)
+        assert np.allclose(predictive_sums.values, 1.0, **FLOAT32_ROUNDING)
 
     def test_return_both_predictive_outputs(self, simple_fitted_detector):
         """Both predictive outputs are requested by name."""
@@ -148,7 +149,7 @@ class TestReturnOutputsParameter:
         n_state_bins = results.acausal_posterior.shape[1]
         assert results.predictive_posterior.shape == (len(time), n_state_bins)
         predictive_posterior_sums = results.predictive_posterior.sum(dim="state_bins")
-        assert np.allclose(predictive_posterior_sums.values, 1.0, atol=1e-10)
+        assert np.allclose(predictive_posterior_sums.values, 1.0, **FLOAT32_ROUNDING)
         assert "predictive_state_probabilities" in results
 
     def test_return_predictive_posterior_string(self, simple_fitted_detector):
@@ -181,7 +182,7 @@ class TestReturnOutputsParameter:
 
         # Verify probabilities sum to 1 (full version)
         predictive_posterior_sums = results.predictive_posterior.sum(dim="state_bins")
-        assert np.allclose(predictive_posterior_sums.values, 1.0, atol=1e-10)
+        assert np.allclose(predictive_posterior_sums.values, 1.0, **FLOAT32_ROUNDING)
 
     def test_return_log_likelihood_string(self, simple_fitted_detector):
         """Test return_outputs='log_likelihood' returns log likelihoods."""

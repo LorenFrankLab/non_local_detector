@@ -11,6 +11,7 @@ from tests._transition_statistics import (
     expanded_responses,
     predicted_rows,
 )
+from tests.conftest import FLOAT32_ROUNDING
 
 # Fewer rows than one trip of the scan, leftover rows, and whole trips.
 ROW_COUNTS = [7, 9, 40]
@@ -87,7 +88,7 @@ def test_stationary_smoother_matches_a_row_by_row_reference(n_rows):
         predicted_probs_next=predicted_next,
     )
 
-    np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=2e-6)
+    np.testing.assert_allclose(np.asarray(smoothed), expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("backend", ["cpu", "gpu"])
@@ -116,9 +117,9 @@ def test_covariate_smoother_matches_a_row_by_row_reference(
     )(*arguments, **keywords)
     alone = core._smoother_covariate_dependent_jit(*arguments, **keywords)
 
-    np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=2e-6)
-    np.testing.assert_allclose(np.asarray(alone), expected, rtol=0, atol=2e-6)
-    np.testing.assert_allclose(np.asarray(pairs), expected_pairs, rtol=0, atol=2e-6)
+    np.testing.assert_allclose(np.asarray(smoothed), expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(np.asarray(alone), expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(np.asarray(pairs), expected_pairs, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("fused", [False, True], ids=["block", "fused"])
@@ -150,5 +151,5 @@ def test_structured_smoother_matches_a_row_by_row_reference(n_rows, fused):
         filtered, jnp.asarray(discrete, jnp.float32), predicted, predicted_next
     )
 
-    np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=2e-6)
-    np.testing.assert_allclose(np.asarray(pairs), expected_pairs, rtol=0, atol=2e-6)
+    np.testing.assert_allclose(np.asarray(smoothed), expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(np.asarray(pairs), expected_pairs, **FLOAT32_ROUNDING)

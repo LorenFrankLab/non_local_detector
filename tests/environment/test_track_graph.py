@@ -20,7 +20,11 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
     predict_sorted_spikes_kde_log_likelihood,
 )
+from tests.conftest import EXACT, FLOAT64_ROUNDING
 from tests.models._helpers import make_two_arm_track
+
+# Linear positions up to 10 cm, stored in float32: 3.8e-7 measured.
+LINEAR_POSITION_FLOAT32 = {"rtol": 1e-7, "atol": 1e-6}
 
 
 def make_line_graph(length=10.0, direction=(1.0, 0.0)):
@@ -70,7 +74,7 @@ def test_get_position_at_time_linearizes_2d_positions_on_graph():
     lin = get_position_at_time(t, pos, spikes, env)
     # On a straight line with start at x=0, linear position equals x coordinate
     assert lin.shape == (spikes.shape[0], 1)
-    assert np.allclose(lin.squeeze(), spikes, rtol=1e-6, atol=1e-6)
+    assert np.allclose(lin.squeeze(), spikes, **FLOAT64_ROUNDING)
 
 
 def test_sorted_kde_encoding_uses_linearized_positions_when_graph_and_2d():
@@ -90,9 +94,13 @@ def test_sorted_kde_encoding_uses_linearized_positions_when_graph_and_2d():
         disable_progress_bar=True,
     )
     # Linear position is the distance travelled along the track, t.
-    np.testing.assert_allclose(enc["marginal_models"][0].samples_, [[2.0], [5.0]])
-    np.testing.assert_allclose(enc["marginal_models"][1].samples_, [[8.0]])
-    np.testing.assert_allclose(enc["occupancy_model"].samples_, t[:, None], atol=1e-6)
+    np.testing.assert_allclose(
+        enc["marginal_models"][0].samples_, [[2.0], [5.0]], **EXACT
+    )
+    np.testing.assert_allclose(enc["marginal_models"][1].samples_, [[8.0]], **EXACT)
+    np.testing.assert_allclose(
+        enc["occupancy_model"].samples_, t[:, None], **LINEAR_POSITION_FLOAT32
+    )
     # Non-local prediction shape sanity
     time_edges = np.linspace(0.0, 10.0, 6)
     ll = predict_sorted_spikes_kde_log_likelihood(
@@ -127,9 +135,11 @@ def test_clusterless_kde_encoding_uses_linearized_positions_when_graph_and_2d():
         disable_progress_bar=True,
     )
     # Linear position is the distance travelled along the track, t.
-    np.testing.assert_allclose(encoding["encoding_positions"][0], [[2.0], [5.0]])
     np.testing.assert_allclose(
-        encoding["occupancy_model"].samples_, t[:, None], atol=1e-6
+        encoding["encoding_positions"][0], [[2.0], [5.0]], **EXACT
+    )
+    np.testing.assert_allclose(
+        encoding["occupancy_model"].samples_, t[:, None], **LINEAR_POSITION_FLOAT32
     )
     # Non-local predictor shape sanity
     time_edges = np.linspace(0.0, 10.0, 6)
@@ -205,7 +215,7 @@ def test_nd_track_graph_handles_interior_on_grid_boundary():
     d_orth = g.edges[(0, 1)]["distance"]
     d_diag = g.edges[(0, diag)]["distance"]
     assert d_orth > 0
-    assert np.isclose(d_diag / d_orth, np.sqrt(2.0))
+    assert np.isclose(d_diag / d_orth, np.sqrt(2.0), **FLOAT64_ROUNDING)
 
 
 # =============================================================================
@@ -244,7 +254,7 @@ def test_get_distances_to_interior_bins_1d_graph_values():
     # Distance from animal at 2.5 to every interior bin center
     interior_centers = env.place_bin_centers_[env.is_track_interior_.ravel()].ravel()
     expected = np.abs(interior_centers - 2.5)
-    np.testing.assert_allclose(distances[0], expected, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(distances[0], expected, **EXACT)
 
 
 def test_get_distances_to_interior_bins_caches_matrix():

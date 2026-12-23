@@ -11,6 +11,11 @@ intervals are exponential with mean 1 (uniform after the CDF transform).
 import numpy as np
 import pytest
 
+# Uniformity p-value above which data simulated from the fitted model passes.
+MODEL_SIGNIFICANCE_LEVEL = 1e-3
+# p-value below which a misspecified model or nonuniform sample must be rejected.
+REJECTION_P_VALUE = 1e-6
+
 
 @pytest.fixture
 def homogeneous_poisson_spike_train():

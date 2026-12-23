@@ -27,8 +27,45 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_spline_predict_matrix,
     make_track_graph_basis,
 )
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING
+
+# The penalty of a linear function matches its closed form to 1.4e-11 relative
+# (6e4 eps), where the fit's conditioning (cond about 7) explains 3e-15: the
+# rounding is in log_rate_prior_smoothness_penalty, whose terms scale with
+# powers of the smoothness length and cancel.
+CLOSED_FORM_PENALTY_RTOL = 1e-8
+# The penalty in meters against centimeters, on its largest entry: 0.57 of
+# FLOAT64_ROUNDING.
+UNIT_PENALTY_PEAK_FRACTION = {"rtol": 0.0, "atol": 1e-9}
+
+# A field fitted beside a silent neuron against the one fitted alone: float32
+# solves in batches of two sizes, 4.8e-7 measured on the CPU, 0.48 of
+# FLOAT32_RELATIVE.
+BATCH_SIZE_RATE_RTOL = 1e-5
 
 SIGMA = 2.0
+
+# Model-level tolerances (not rounding).
+# Brute-force quadrature (and finite differences on a track graph) only
+# approximate the penalty integrals: bounds as fractions of the largest entry.
+QUADRATURE_1D_FRACTION = 1e-6
+TRACK_GRAPH_QUADRATURE_FRACTION = 1e-5
+# Centering columns on bin centers moves the penalty, and the binned fit,
+# slightly with the bin size (discretization, by design).
+PENALTY_BIN_SIZE_RTOL = 1e-3
+FIT_BIN_SIZE_RTOL = 1e-3
+# A finite spline basis approximates the continuous Whittle-Matern field.
+MATERN_1D_RTOL = 0.01
+MATERN_2D_RTOL = 0.03
+# Regularized fits with knots finer than bins: coefficients stay within this
+# ratio of the ridge fit's, and the log rate recovers the simulated field.
+COEFFICIENT_BOUND_RATIO = 1.5
+LOG_RATE_MEDIAN_ERROR_MAX = 0.5
+LOG_RATE_ERROR_MAX = 2.0
+# REML recovers the simulated smoothness length and SD within this ratio.
+REML_RECOVERY_RATIO = 1.25
+# In unvisited bins the REML fit stays within this ratio of the ridge fit.
+UNVISITED_RATE_RATIO = 1.25
 
 
 def _constant(n_dims, sigma=SIGMA):
@@ -96,7 +133,7 @@ def test_linear_function_penalty_matches_closed_form(n_dims):
         length ** (-n_dims) * extent**n_dims / 12.0
         + 2.0 * length ** (2 - n_dims) * extent ** (n_dims - 2)
     )
-    np.testing.assert_allclose(measured, expected, rtol=1e-8)
+    np.testing.assert_allclose(measured, expected, rtol=CLOSED_FORM_PENALTY_RTOL)
 
 
 def test_penalty_matches_brute_force_quadrature_1d():
@@ -122,7 +159,10 @@ def test_penalty_matches_brute_force_quadrature_1d():
         + length**3 * (second * weights[:, None]).T @ second
     )
     np.testing.assert_allclose(
-        penalty[1:, 1:], brute, rtol=0, atol=1e-6 * np.max(np.abs(brute))
+        penalty[1:, 1:],
+        brute,
+        rtol=0,
+        atol=QUADRATURE_1D_FRACTION * np.max(np.abs(brute)),
     )
     np.testing.assert_array_equal(penalty[0], 0.0)
     np.testing.assert_array_equal(penalty[:, 0], 0.0)
@@ -174,7 +214,10 @@ def test_track_graph_penalty_sums_each_edge_brute_force():
             + length**3 * (second * weights[:, None]).T @ second
         )
     np.testing.assert_allclose(
-        penalty[1:, 1:], brute, rtol=0, atol=1e-5 * np.max(np.abs(brute))
+        penalty[1:, 1:],
+        brute,
+        rtol=0,
+        atol=TRACK_GRAPH_QUADRATURE_FRACTION * np.max(np.abs(brute)),
     )
 
 
@@ -197,7 +240,7 @@ def test_penalty_does_not_depend_on_bin_size_1d(name):
         environment = _grid(100.0, bin_size)
         basis = _spline_basis(environment, 7.07)
         penalties.append(_penalty_of(function, basis, environment, points, 20.0))
-    np.testing.assert_allclose(penalties, penalties[0], rtol=1e-3)
+    np.testing.assert_allclose(penalties, penalties[0], rtol=PENALTY_BIN_SIZE_RTOL)
 
 
 @pytest.mark.parametrize(
@@ -216,7 +259,7 @@ def test_penalty_does_not_depend_on_bin_size_2d(function):
         environment = _grid(60.0, bin_size, n_dims=2)
         basis = _spline_basis(environment, 7.07)
         penalties.append(_penalty_of(function, basis, environment, points, 20.0))
-    np.testing.assert_allclose(penalties, penalties[0], rtol=1e-3)
+    np.testing.assert_allclose(penalties, penalties[0], rtol=PENALTY_BIN_SIZE_RTOL)
 
 
 def test_track_graph_penalty_does_not_depend_on_bin_size():
@@ -226,7 +269,7 @@ def test_track_graph_penalty_does_not_depend_on_bin_size():
         )
         for environment in (_corner_track(2.0), _corner_track(0.25))
     ]
-    np.testing.assert_allclose(penalties[1], penalties[0], rtol=1e-12, atol=0)
+    np.testing.assert_allclose(penalties[1], penalties[0], **FLOAT64_RELATIVE)
 
 
 def _matern_correlation(distance, nu, length):
@@ -237,8 +280,8 @@ def _matern_correlation(distance, nu, length):
 @pytest.mark.parametrize(
     ("n_dims", "extent", "knot_spacing", "length", "x", "y", "rtol"),
     [
-        (1, 400.0, 2.5, 10.0, [170.0], [230.0], 0.01),
-        (2, 100.0, 4.0, 8.0, [26.0, 50.0], [74.0, 50.0], 0.03),
+        (1, 400.0, 2.5, 10.0, [170.0], [230.0], MATERN_1D_RTOL),
+        (2, 100.0, 4.0, 8.0, [26.0, 50.0], [74.0, 50.0], MATERN_2D_RTOL),
     ],
     ids=["1-D", "2-D"],
 )
@@ -314,13 +357,13 @@ def test_knots_finer_than_bins_stay_bounded():
     for length in (20.0, 80.0):
         coefficients, log_rate = fit(log_rate_smoothness_length=length)
         assert coefficients.shape[1] == 67
-        assert np.max(np.abs(coefficients[0, 1:])) < 1.5 * np.max(
+        assert np.max(np.abs(coefficients[0, 1:])) < COEFFICIENT_BOUND_RATIO * np.max(
             np.abs(ridge_coefficients[0, 1:])
         )
         assert np.all(np.isfinite(log_rate))
         error = np.abs(log_rate - true_log_rate)
-        assert np.median(error) < 0.5
-        assert np.max(error) < 2.0
+        assert np.median(error) < LOG_RATE_MEDIAN_ERROR_MAX
+        assert np.max(error) < LOG_RATE_ERROR_MAX
 
 
 def test_field_at_a_track_end_does_not_depend_on_bin_size():
@@ -354,7 +397,7 @@ def test_field_at_a_track_end_does_not_depend_on_bin_size():
         rates.append(
             np.exp(design @ np.asarray(encoding["coefficients"], np.float64)[0])
         )
-    np.testing.assert_allclose(rates[1], rates[0], rtol=1e-3)
+    np.testing.assert_allclose(rates[1], rates[0], rtol=FIT_BIN_SIZE_RTOL)
 
 
 def test_penalty_is_unit_invariant():
@@ -370,8 +413,9 @@ def test_penalty_is_unit_invariant():
     penalty_m = rate_map_prior.log_rate_prior_smoothness_penalty(
         meters, _spline_basis(meters, 0.0707), 0.2, SIGMA
     )
+    peak = np.max(np.abs(penalty_cm))
     np.testing.assert_allclose(
-        penalty_m, penalty_cm, rtol=0, atol=1e-9 * np.max(np.abs(penalty_cm))
+        penalty_m / peak, penalty_cm / peak, **UNIT_PENALTY_PEAK_FRACTION
     )
 
 
@@ -393,7 +437,9 @@ def test_penalty_ignores_bins_outside_the_interior():
     # The half-region penalty is at most the full-region one (a smaller
     # integration region) and strictly smaller in some direction.
     gap = np.linalg.eigvalsh(p_full[1:, 1:] - p_half[1:, 1:])
-    assert gap.min() > -1e-9 * np.max(np.abs(p_full))
+    assert gap.min() > -(
+        FLOAT64_ROUNDING["atol"] + FLOAT64_ROUNDING["rtol"] * np.max(np.abs(p_full))
+    )
     assert gap.max() > 0.1 * np.max(np.abs(p_full))
 
 
@@ -476,8 +522,12 @@ def test_reml_recovers_the_smoothness_of_matern_fields():
     selection = rate_map_prior.select_log_rate_prior(
         prepared, environment, cell_counts, log_rate_prior_std=32.0
     )
-    assert abs(np.log(selection.log_rate_smoothness_length / 10.0)) < np.log(1.25)
-    assert abs(np.log(selection.log_rate_smoothness_std / 1.0)) < np.log(1.25)
+    assert abs(np.log(selection.log_rate_smoothness_length / 10.0)) < np.log(
+        REML_RECOVERY_RATIO
+    )
+    assert abs(np.log(selection.log_rate_smoothness_std / 1.0)) < np.log(
+        REML_RECOVERY_RATIO
+    )
     assert np.isfinite(selection.reml_objective)
 
 
@@ -582,7 +632,9 @@ def test_unvisited_bins_stay_near_the_ridge_fit(rate_map_basis):
         )
     reml, ridge = np.asarray(peaks).T
     assert np.all(reml < 1.5 * true_peak)
-    assert np.median(reml) < 1.25 * max(float(np.median(ridge)), true_peak)
+    assert np.median(reml) < UNVISITED_RATE_RATIO * max(
+        float(np.median(ridge)), true_peak
+    )
 
 
 def test_reml_predicts_held_out_spikes_better_than_fixed_choices():
@@ -769,7 +821,7 @@ def test_reml_fit_with_a_silent_neuron():
     silent = np.zeros(0)
     alone = place_fields(spike_times, "reml")
     beside = place_fields([spike_times[0], silent], "reml")
-    np.testing.assert_allclose(beside[0], alone[0], rtol=1e-5)
+    np.testing.assert_allclose(beside[0], alone[0], rtol=BATCH_SIZE_RATE_RTOL)
     np.testing.assert_array_equal(beside[1], np.float32(RATE_EPS_HZ))
     np.testing.assert_array_equal(
         place_fields([silent], "reml"), place_fields([silent], None)
@@ -915,11 +967,14 @@ def test_penalty_is_the_ridge_plus_the_smoothness_prior(basis_kind):
     ridge = sorted_spikes_glm.log_rate_prior_l2_penalty(predict, 2.0)
     expected = smoothness.copy()
     expected[1:, 1:] += ridge * np.eye(len(expected) - 1)
-    np.testing.assert_allclose(penalty, expected, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(penalty, expected, **FLOAT64_RELATIVE)
     # REML scores candidates with the penalty the fits then use.
     terms = rate_map_prior._prior_terms(basis, environment, predict, 2.0)
     np.testing.assert_allclose(
-        terms.penalty(12.0, 0.7), penalty, rtol=1e-12, atol=1e-12 * penalty.max()
+        terms.penalty(12.0, 0.7),
+        penalty,
+        rtol=0,
+        atol=FLOAT64_ROUNDING["rtol"] * penalty.max(),
     )
     np.testing.assert_array_equal(penalty[0], 0.0)
     np.testing.assert_array_equal(penalty[:, 0], 0.0)

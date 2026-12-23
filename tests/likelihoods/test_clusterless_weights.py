@@ -25,11 +25,28 @@ from non_local_detector.likelihoods.clusterless_kde import (
     mark_reference_scale,
     predict_clusterless_kde_log_likelihood,
 )
-from tests.conftest import precision_mode
-from tests.likelihoods.conftest import (
-    FLOAT32_ROUNDING,
-    training_mark_references,
-)
+from tests.conftest import FLOAT32_ROUNDING, precision_mode
+from tests.likelihoods.conftest import training_mark_references
+
+# Constant weights rescale the GMM fit: the log likelihoods move by up to
+# 3.8e-5 at magnitudes up to 75 on the A100 (1.08x FLOAT32_ROUNDING; 7.3e-7
+# relative on CPU), through the mixture's float32 log-sum-exp over
+# components, which the test cannot see.
+CONSTANT_WEIGHT_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
+# A binary-weighted KDE fit against the fit of the weighted subset, two
+# programs that group the float32 sums differently: 4.9e-7 relative on CPU,
+# 2.3e-6 under XLA's CPU fast math.
+BINARY_WEIGHT_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
+
+# Fitted occupancy share left of the midpoint with uniform weights, against the
+# ideal half: kernel smoothing and the track's ends move it.
+OCCUPANCY_SHARE_ATOL = 0.05
+# Weighted left share: the ideal is 0.86, and 0.5 if the weights were ignored.
+OCCUPANCY_SHARE_MIN = 0.7
+# Smallest fitted component weight: a guard-level phantom component sits far below.
+MIN_COMPONENT_WEIGHT = 1e-3
+# Sample mean of 200 positions drawn from N(5, 0.3): sampling noise, not rounding.
+GMM_MEAN_POSITION_ATOL = 0.1
 
 
 def _mark_reference(encoding, t_pos, spike_times, feats, weights=None):
@@ -98,8 +115,8 @@ def test_weights_shift_the_clusterless_kde_occupancy(simple_1d_environment):
         occupancy = np.asarray(encoding["occupancy"])
         return occupancy[centers < 5.0].sum() / occupancy.sum()
 
-    assert left_share(uniform) == pytest.approx(0.5, abs=0.05)
-    assert left_share(weighted) > 0.7
+    assert left_share(uniform) == pytest.approx(0.5, abs=OCCUPANCY_SHARE_ATOL)
+    assert left_share(weighted) > OCCUPANCY_SHARE_MIN
 
 
 def test_binary_weights_match_subset_fit_clusterless_kde(simple_1d_environment):
@@ -159,7 +176,7 @@ def test_binary_weights_match_subset_fit_clusterless_kde(simple_1d_environment):
         t_edges,
     )
 
-    assert np.allclose(ll_weighted, ll_subset, rtol=1e-5, atol=1e-6), (
+    assert np.allclose(ll_weighted, ll_subset, **BINARY_WEIGHT_TOLERANCE), (
         f"binary-weighted fit != subset fit; max|diff|="
         f"{np.abs(ll_weighted - ll_subset).max():.3e}"
     )
@@ -205,8 +222,8 @@ def test_weights_shift_the_clusterless_gmm_occupancy(simple_1d_environment):
         occupancy = np.exp(np.asarray(encoding["log_occupancy"]))
         return occupancy[centers < 5.0].sum() / occupancy.sum()
 
-    assert left_share(uniform) == pytest.approx(0.5, abs=0.05)
-    assert left_share(weighted) > 0.7
+    assert left_share(uniform) == pytest.approx(0.5, abs=OCCUPANCY_SHARE_ATOL)
+    assert left_share(weighted) > OCCUPANCY_SHARE_MIN
 
 
 @pytest.mark.parametrize("is_local", [False, True])
@@ -265,8 +282,7 @@ def test_constant_weights_predict_like_unweighted_clusterless_gmm(
     unweighted = predict(None)
     constant = predict(np.full(t_pos.size, 2.5))
     assert np.ptp(unweighted) > 1.0  # the likelihood is informative
-    # Measured: at most 7.3e-7 relative.
-    np.testing.assert_allclose(constant, unweighted, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(constant, unweighted, **CONSTANT_WEIGHT_TOLERANCE)
 
 
 @pytest.mark.parametrize("bad_feature", [np.nan, np.inf, -np.inf])
@@ -306,14 +322,13 @@ def test_gmm_nonfinite_features_are_ignored_only_at_zero_weight(
     expected = fit(spikes[keep], features[keep])
     actual = fit(spikes, features)
     for key in ("log_occupancy", "mean_rates", "summed_ground_process_intensity"):
-        np.testing.assert_allclose(actual[key], expected[key], rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(actual[key], expected[key], **FLOAT32_ROUNDING)
     for key in ("gpi_models", "joint_models"):
         for attribute in ("weights_", "means_", "covariances_"):
             np.testing.assert_allclose(
                 getattr(actual[key][0], attribute),
                 getattr(expected[key][0], attribute),
-                rtol=1e-5,
-                atol=1e-6,
+                **FLOAT32_ROUNDING,
             )
 
 
@@ -359,7 +374,7 @@ def test_all_zero_weights_are_finite_clusterless_gmm(simple_1d_environment):
 
     assert np.all(np.isfinite(np.asarray(enc["log_occupancy"])))
     assert np.all(np.isfinite(np.asarray(enc["mean_rates"])))
-    assert np.allclose(np.asarray(enc["mean_rates"]), 0.0)
+    assert np.all(np.asarray(enc["mean_rates"]) == 0)
     assert np.all(np.isfinite(np.asarray(enc["summed_ground_process_intensity"])))
 
 
@@ -444,15 +459,14 @@ def test_vanishing_spike_weight_does_not_create_a_phantom_component(
     dropped = fit(0.0)
 
     joint = vanishing["joint_models"][0]
-    assert np.min(np.asarray(joint.weights_)) > 1e-3  # no guard-level component
+    assert np.min(np.asarray(joint.weights_)) > MIN_COMPONENT_WEIGHT
     assert vanishing["gmm_effective_components"]["joint"] == [3]
     for key in ("gpi_models", "joint_models"):
         for attribute in ("weights_", "means_", "covariances_"):
             np.testing.assert_allclose(
                 getattr(vanishing[key][0], attribute),
                 getattr(dropped[key][0], attribute),
-                rtol=1e-5,
-                atol=1e-6,
+                **FLOAT32_ROUNDING,
             )
 
 
@@ -521,7 +535,9 @@ def test_gmm_excluded_sample_positions_do_not_move_the_fit(simple_1d_environment
         )
 
     near, far = fit(5.0), fit(9.0)
-    assert float(far["joint_models"][0].means_[0, 0]) == pytest.approx(5.0, abs=0.1)
+    assert float(far["joint_models"][0].means_[0, 0]) == pytest.approx(
+        5.0, abs=GMM_MEAN_POSITION_ATOL
+    )
     for key in ("log_occupancy", "mean_rates", "summed_ground_process_intensity"):
         np.testing.assert_array_equal(far[key], near[key])
     for key in ("gpi_models", "joint_models"):
@@ -547,7 +563,7 @@ def test_all_zero_weights_are_finite_clusterless_kde(simple_1d_environment):
 
     assert np.all(np.isfinite(np.asarray(enc["occupancy"])))
     assert np.all(np.isfinite(np.asarray(enc["mean_rates"])))
-    assert np.allclose(np.asarray(enc["mean_rates"]), 0.0)
+    assert np.all(np.asarray(enc["mean_rates"]) == 0)
     assert np.all(np.isfinite(np.asarray(enc["summed_ground_process_intensity"])))
 
 
@@ -576,6 +592,5 @@ def test_none_weights_match_uniform_clusterless_gmm(simple_1d_environment):
     assert np.allclose(
         np.asarray(none_enc["log_occupancy"]),
         np.asarray(ones_enc["log_occupancy"]),
-        atol=1e-4,
-        rtol=1e-4,
+        **FLOAT32_ROUNDING,
     )

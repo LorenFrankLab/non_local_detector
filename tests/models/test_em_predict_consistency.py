@@ -19,8 +19,18 @@ from non_local_detector import (
 )
 from non_local_detector.exceptions import CompatibilityWarning
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import (
+    EXACT,
+    FLOAT32_ROUNDING,
+    em_stops_at_max_iter,
+    exact_on_cpu,
+)
 from tests.models._helpers import CLUSTERLESS_SIM_RATE
+
+# estimate_parameters' final posterior and predict's run the same float32
+# computation. Identical on CPU (JAX 0.9.0 and 0.12.1) and the A100 here, but
+# separately compiled programs can differ by an ulp.
+SAME_COMPUTATION_TOLERANCE = {"rtol": 1e-7, "atol": 1e-10}
 
 
 class TestEstimateParametersPredictConsistency:
@@ -64,7 +74,7 @@ class TestEstimateParametersPredictConsistency:
         np.testing.assert_allclose(
             est_results.acausal_posterior.values,
             pred_results.acausal_posterior.values,
-            atol=1e-10,
+            **EXACT,
             err_msg=(
                 "Posterior from estimate_parameters does not match predict() "
                 "with the same fitted parameters. estimate_parameters may be "
@@ -74,7 +84,7 @@ class TestEstimateParametersPredictConsistency:
         np.testing.assert_allclose(
             est_results.acausal_state_probabilities.values,
             pred_results.acausal_state_probabilities.values,
-            atol=1e-10,
+            **SAME_COMPUTATION_TOLERANCE,
         )
 
         # The final marginal log-likelihood stored in estimate_parameters
@@ -82,7 +92,7 @@ class TestEstimateParametersPredictConsistency:
         est_final_ll = est_results.attrs["marginal_log_likelihoods"][-1]
         pred_ll = pred_results.attrs["marginal_log_likelihoods"]
         pred_ll_scalar = float(pred_ll[-1]) if np.ndim(pred_ll) > 0 else float(pred_ll)
-        assert np.isclose(est_final_ll, pred_ll_scalar, atol=1e-10), (
+        assert np.isclose(est_final_ll, pred_ll_scalar, **FLOAT32_ROUNDING), (
             f"Final marginal LL from estimate_parameters ({est_final_ll}) does "
             f"not match predict() LL ({pred_ll_scalar})."
         )
@@ -269,9 +279,10 @@ class TestDiscreteInitialConditionsSpecPreserved:
         np.testing.assert_array_equal(
             classifier.initial_conditions_, ic_estimated_classifier.initial_conditions_
         )
-        np.testing.assert_array_equal(
+        np.testing.assert_allclose(
             classifier.discrete_state_transitions_,
             ic_estimated_classifier.discrete_state_transitions_,
+            **exact_on_cpu(FLOAT32_ROUNDING),
         )
 
     def test_sklearn_clone_works_after_fit(self, ic_estimated_classifier):

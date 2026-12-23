@@ -18,6 +18,11 @@ from non_local_detector.likelihoods.common import spike_rows
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
 from non_local_detector.time_edges import _DecodeTimeGrid
 
+# Block size 7 against 10000 regroups the float32 KDE sums (2000 occupancy
+# samples, 200 spikes); their rounding reaches ~16 ulp of log likelihoods
+# near 4, past half of FLOAT32_ROUNDING.
+DENSITY_BLOCK_SIZE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-4}
+
 
 def test_local_density_preparation_reuses_geometry_and_invalidates_model_leaves(
     monkeypatch,
@@ -255,7 +260,7 @@ def test_clusterless_prediction_evaluates_fitted_densities_in_its_block_size(
     assert set(blocks) == {7}
     assert model["occupancy_model"].block_size == 10_000
     assert {gpi.block_size for gpi in model["gpi_models"]} == {10_000}
-    np.testing.assert_allclose(blocked, fitted, rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(blocked, fitted, **DENSITY_BLOCK_SIZE_FLOAT32)
 
 
 @pytest.mark.parametrize("dtype", [np.int16, np.int32, np.int64])

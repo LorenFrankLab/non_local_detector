@@ -5,8 +5,17 @@ import numpy as np
 import pytest
 
 from non_local_detector.likelihoods.common import _KDE_SAMPLE_TILE
+from tests.conftest import assert_finite_allclose
 from tests.likelihoods._kde_nonlocal import TILINGS, nonlocal_log_terms
 from tests.likelihoods.conftest import realistic_log_background
+
+# Zero-mass rows tiled apart from the rest: 3.1e-6 at magnitudes up to 2.4
+# (0.90 of FLOAT32_ROUNDING here, too close to it for that default).
+EMPTY_TILE_RTOL = 1e-4
+
+# Tiled float32 terms against float64 direct products: 6.9e-6 at most over log
+# terms of 1-36, 0.55 of FLOAT32_ROUNDING.
+DIRECT_PRODUCT_TOL = {"rtol": 1e-4, "atol": 1e-5}
 
 
 @pytest.mark.parametrize("tiling", TILINGS.values(), ids=TILINGS.keys())
@@ -55,8 +64,7 @@ def test_empty_encoding_tiles_match_independent_density(tiling, empty_tile):
         encoding_weights=weights.astype(np.float32),
         **tiling,
     )
-    assert np.isfinite(actual).all()
-    np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
+    assert_finite_allclose(actual, expected, DIRECT_PRODUCT_TOL)
 
 
 @pytest.mark.parametrize("tiling", TILINGS.values(), ids=TILINGS.keys())
@@ -106,4 +114,4 @@ def test_zero_mass_position_rows_do_not_poison_remaining_rows(tiling):
         np.log(5 / 9 / (2 * np.pi)),
         np.broadcast_to(log_background[:, None], (2, 3)),
     )
-    np.testing.assert_allclose(actual, expected, rtol=1e-4)
+    np.testing.assert_allclose(actual, expected, rtol=EMPTY_TILE_RTOL)

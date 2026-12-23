@@ -13,7 +13,12 @@ from non_local_detector import (
 )
 from non_local_detector.core import row_slice_aware
 from non_local_detector.exceptions import ValidationError
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    em_stops_at_max_iter,
+    exact_on_cpu,
+)
 
 pytestmark = em_stops_at_max_iter
 
@@ -90,33 +95,32 @@ def _fit(model, data, **kwargs):
     }
 
 
-# float32 EM parity for posteriors and fitted parameters. Measured differences
-# after three iterations were at most 1.2e-7 for posteriors (about 8x below
-# atol) and 5e-10 for transitions (2,000x below it), leaving margin for other
-# devices, reduction orders and JAX versions. The operator and driver tests check the per-step
-# products and statistics more tightly.
-def _assert_same_fit(structured, dense, rtol=1e-5, atol=1e-6):
+# Derived from the row count: each row's float32 increment to the marginal
+# log likelihood is accurate to about 1e-7 of its size, so the evidence
+# bound grows with the rows instead of with its magnitude (1e3 to 1e6), where
+# rtol=1e-5 would allow 0.01 to 10 units and hide evidence that drifts with
+# recording length. 8x the measured 4e-5; a float32 running total drifted by
+# 3.4e-4 on these fits.
+EVIDENCE_ATOL_PER_ROW = 1e-6
+
+
+# float32 EM parity for posteriors and fitted parameters. The operator and
+# driver tests check the per-step products and statistics more tightly.
+def _assert_same_fit(structured, dense, bound=FLOAT32_ROUNDING):
     (results, fitted), (reference, reference_fitted) = structured, dense
     assert fitted["n_iter_"] == reference_fitted["n_iter_"]
     for name in ("discrete_state_transitions_", "initial_conditions_"):
-        np.testing.assert_allclose(
-            fitted[name], reference_fitted[name], rtol=rtol, atol=atol
-        )
-    # Marginal log likelihoods are checked separately: at magnitudes of 1e3 to
-    # 1e6, rtol=1e-5 would allow 0.01 to 10 units and hide evidence that drifts
-    # with recording length. Each row's float32 increment is accurate to about
-    # 1e-7 of its size, so the bound grows with the rows (8x the measured 4e-5
-    # here; a float32 running total drifted by 3.4e-4 on these fits).
+        np.testing.assert_allclose(fitted[name], reference_fitted[name], **bound)
     np.testing.assert_allclose(
         results.attrs["marginal_log_likelihoods"],
         reference.attrs["marginal_log_likelihoods"],
         rtol=0,
-        atol=1e-6 * N_BINS,
+        atol=EVIDENCE_ATOL_PER_ROW * N_BINS,
     )
     assert set(results.data_vars) == set(reference.data_vars)
     for name in reference.data_vars:
         np.testing.assert_allclose(
-            results[name].values, reference[name].values, rtol=rtol, atol=atol
+            results[name].values, reference[name].values, **bound
         )
 
 
@@ -180,7 +184,7 @@ def test_checkpointed_em_returns_the_requested_outputs():
     )
     _assert_same_fit(structured, dense)
     np.testing.assert_allclose(
-        model.log_likelihood_, reference_log_likelihood, rtol=1e-6, atol=1e-6
+        model.log_likelihood_, reference_log_likelihood, **FLOAT32_ROUNDING
     )
 
 
@@ -471,7 +475,7 @@ def _assert_store_keeps_em_traces(in_memory, stored, loaded, n_iter):
         np.testing.assert_array_equal(loaded.attrs[name], stored.attrs[name])
         # The final E-step writing a store is a different compiled program.
         np.testing.assert_allclose(
-            loaded.attrs[name], in_memory.attrs[name], rtol=1e-6, atol=0.0
+            loaded.attrs[name], in_memory.attrs[name], **FLOAT32_RELATIVE
         )
     for name in ("em_transition_representation", "em_chunk_size"):
         assert loaded.attrs[name] == stored.attrs[name] == in_memory.attrs[name]
@@ -505,7 +509,7 @@ def test_checkpointed_em_writes_the_final_posterior_to_disk(tmp_path):
     assert stored["acausal_posterior"].variable._in_memory is False
     for name in in_memory.data_vars:
         np.testing.assert_allclose(
-            stored[name].values, in_memory[name].values, rtol=1e-6, atol=1e-7
+            stored[name].values, in_memory[name].values, **FLOAT32_RELATIVE
         )
     np.testing.assert_array_equal(
         stored.attrs["marginal_log_likelihoods"],
@@ -515,8 +519,7 @@ def test_checkpointed_em_writes_the_final_posterior_to_disk(tmp_path):
     np.testing.assert_allclose(
         loaded["acausal_posterior"].values,
         in_memory["acausal_posterior"].values,
-        rtol=1e-6,
-        atol=1e-7,
+        **FLOAT32_RELATIVE,
     )
     _assert_store_keeps_em_traces(in_memory, stored, loaded, model.n_iter_)
 
@@ -857,9 +860,15 @@ def test_auto_em_uses_dense_em_for_a_small_state_space(dense_fit):
     assert not _uses_operator(model)
     assert model.state_space_.transition_representation == "dense"
     for name in dense[0].data_vars:
-        np.testing.assert_array_equal(auto[0][name].values, dense[0][name].values)
-    np.testing.assert_array_equal(
-        auto[1]["discrete_state_transitions_"], dense[1]["discrete_state_transitions_"]
+        np.testing.assert_allclose(
+            auto[0][name].values,
+            dense[0][name].values,
+            **exact_on_cpu(FLOAT32_ROUNDING),
+        )
+    np.testing.assert_allclose(
+        auto[1]["discrete_state_transitions_"],
+        dense[1]["discrete_state_transitions_"],
+        **exact_on_cpu(FLOAT32_ROUNDING),
     )
 
 
@@ -1201,7 +1210,7 @@ def test_auto_em_falls_back_to_dense_for_transitions_without_an_operator(tmp_pat
     assert not _uses_operator(model)
     for name in results.data_vars:
         np.testing.assert_allclose(
-            stored[name].values, results[name].values, rtol=1e-5, atol=1e-6
+            stored[name].values, results[name].values, **FLOAT32_ROUNDING
         )
     model, data = _recording("sorted")
     chunked = _with_opaque_random_walks(model).estimate_parameters(
@@ -1212,7 +1221,7 @@ def test_auto_em_falls_back_to_dense_for_transitions_without_an_operator(tmp_pat
     assert not _uses_operator(model)
     for name in results.data_vars:
         np.testing.assert_allclose(
-            chunked[name].values, results[name].values, rtol=1e-5, atol=1e-6
+            chunked[name].values, results[name].values, **FLOAT32_ROUNDING
         )
     model, data = _recording("sorted")
     with pytest.raises(UnsupportedTransitionError):

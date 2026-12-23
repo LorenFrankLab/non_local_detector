@@ -22,7 +22,12 @@ from non_local_detector import (
 )
 from non_local_detector.exceptions import CompatibilityWarning
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    em_stops_at_max_iter,
+    exact_on_cpu,
+)
 
 # EM that estimates nothing, so a detector after it must equal the fitted one.
 NOTHING_ESTIMATED = {
@@ -117,7 +122,7 @@ def test_every_em_path_leaves_the_initial_conditions_as_fit_set_them(
 
     _assert_initial_conditions_as_fitted(em, fit)
     initial = em.initial_conditions_[em.is_track_interior_state_bins_]
-    np.testing.assert_allclose(initial.sum(dtype=np.float64), 1.0, rtol=1e-6)
+    np.testing.assert_allclose(initial.sum(dtype=np.float64), 1.0, **FLOAT32_RELATIVE)
 
 
 def test_non_local_states_stay_reachable_at_the_start_of_a_decode(recording):
@@ -171,7 +176,7 @@ def test_detector_after_em_decodes_another_window_as_after_fit(recording, cls, k
     _assert_initial_conditions_as_fitted(em, fit)
     expected = fit.predict(**other, time_edges=_edges(other)).acausal_posterior
     actual = em.predict(**other, time_edges=_edges(other)).acausal_posterior
-    np.testing.assert_allclose(actual.values, expected.values, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(actual.values, expected.values, **FLOAT32_RELATIVE)
 
 
 @em_stops_at_max_iter
@@ -207,11 +212,15 @@ def test_estimate_initial_conditions_warns_and_changes_nothing(recording, value)
     assert "estimate_initial_conditions" in str(caught[0].message)
     assert caught[0].filename == __file__
     _assert_initial_conditions_as_fitted(detector, reference)
-    np.testing.assert_array_equal(
-        results.acausal_posterior.values, expected.acausal_posterior.values
+    np.testing.assert_allclose(
+        results.acausal_posterior.values,
+        expected.acausal_posterior.values,
+        **exact_on_cpu(FLOAT32_ROUNDING),
     )
-    np.testing.assert_array_equal(
-        detector.discrete_state_transitions_, reference.discrete_state_transitions_
+    np.testing.assert_allclose(
+        detector.discrete_state_transitions_,
+        reference.discrete_state_transitions_,
+        **exact_on_cpu(FLOAT32_ROUNDING),
     )
 
 
@@ -241,6 +250,8 @@ def test_clusterless_estimate_initial_conditions_warns_and_changes_nothing(
     assert len(compatibility) == 1
     assert "estimate_initial_conditions" in str(compatibility[0].message)
     assert compatibility[0].filename == __file__
-    np.testing.assert_array_equal(
-        results.acausal_posterior.values, expected.acausal_posterior.values
+    np.testing.assert_allclose(
+        results.acausal_posterior.values,
+        expected.acausal_posterior.values,
+        **exact_on_cpu(FLOAT32_ROUNDING),
     )

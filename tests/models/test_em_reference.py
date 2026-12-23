@@ -63,6 +63,14 @@ from tests.models._detector_reference import (
     time_centers,
 )
 
+# A fitted float32 stationary transition matrix against the float64 M-step:
+# 4.6e-8 measured.
+STATIONARY_M_STEP_FLOAT32 = {"rtol": 0.0, "atol": 1e-6}
+
+# The refit place fields against a float64 weighted KDE: 7.7e-6 at magnitudes
+# up to 12 (0.61 of FLOAT32_ROUNDING here, too close to it for that default).
+PLACE_FIELD_RTOL = 1e-5
+
 pytestmark = em_stops_at_max_iter
 
 # One decode bin per position sample, centred on it.
@@ -73,17 +81,10 @@ REGULARIZATION = 0.1
 # A covariate of order one: the animal's speed, in units of 10 cm/s.
 SPEED = 0.55 * np.pi * np.abs(np.cos(np.pi * time_centers(EM_TIME_EDGES)))
 
-# The expected counts come from float32 posteriors, about 1e-6 relative for
-# probabilities of order one, so the closed-form transitions agree to about
-# that (measured: 1.9e-8). The M-step moves them by up to 0.09 from the start.
-STATIONARY_ATOL = 1e-6
 # The covariate M-step optimizes on float32 responses: its optimum moves with
 # their 1e-6 relative rounding, scaled by the curvature (measured: 1.1e-6 in
 # probability).
 COVARIATE_ATOL = 1e-5
-# Place fields: float32 KDE rates (about 1e-6 relative) from weights that are
-# float32 posteriors (measured: 6.9e-7). The weighting moves them by 16%.
-PLACE_FIELD_RTOL = 1e-5
 
 # (transition_representation, whether a result store is written)
 EM_MODES = {
@@ -199,8 +200,7 @@ def test_stationary_m_step_is_the_closed_form_dirichlet_map(mode, tmp_path):
     np.testing.assert_allclose(
         detector.discrete_state_transitions_,
         reference_stationary_m_step(),
-        rtol=0,
-        atol=STATIONARY_ATOL,
+        **STATIONARY_M_STEP_FLOAT32,
     )
 
 

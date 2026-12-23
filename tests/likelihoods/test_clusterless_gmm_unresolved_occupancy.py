@@ -33,7 +33,11 @@ from non_local_detector.model_checking.clusterless import (
     mdci_transform,
 )
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import precision_mode
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT64_RELATIVE,
+    precision_mode,
+)
 
 DT = 0.002
 # 20,000 position samples per recording.
@@ -256,12 +260,12 @@ def test_unresolved_bins_score_only_the_background(coverage, bin_tile_size):
     )
 
     np.testing.assert_allclose(
-        log_likelihood[:, unresolved], background[:, unresolved], rtol=1e-5
+        log_likelihood[:, unresolved], background[:, unresolved], **FLOAT32_RELATIVE
     )
     np.testing.assert_allclose(
         log_likelihood[:, unresolved],
         np.broadcast_to(independent[:, None], log_likelihood[:, unresolved].shape),
-        rtol=1e-5,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -275,7 +279,7 @@ def test_fitted_intensity_is_zero_only_where_occupancy_is_unresolved(coverage):
     np.testing.assert_allclose(
         intensity[~unresolved],
         _unthresholded_intensity(encoding)[~unresolved],
-        rtol=1e-6,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -300,9 +304,11 @@ def test_local_likelihood_outside_coverage_is_the_background(coverage, with_spik
         marks=marks,
     )
 
-    np.testing.assert_allclose(log_likelihood, background, rtol=1e-5)
+    np.testing.assert_allclose(log_likelihood, background, **FLOAT32_RELATIVE)
     np.testing.assert_allclose(
-        log_likelihood, _independent_background(data, spikes, marks), rtol=1e-5
+        log_likelihood,
+        _independent_background(data, spikes, marks),
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -371,7 +377,7 @@ def test_encoding_model_without_threshold_decodes_as_fitted(coverage):
 
     non_local = _predict(data, old)
     np.testing.assert_allclose(
-        non_local, _unthresholded_non_local(data, old), rtol=1e-5, atol=1e-5
+        non_local, _unthresholded_non_local(data, old), **UNTHRESHOLDED_TOLERANCE
     )
 
     no_spikes, no_marks = _no_spikes(data)
@@ -387,11 +393,23 @@ def test_encoding_model_without_threshold_decodes_as_fitted(coverage):
         for gpi, rate in zip(old["gpi_models"], old["mean_rates"], strict=True)
     )
     expected = -DT * (unthresholded_rate + background_rate(len(old["gpi_models"])))
-    np.testing.assert_allclose(local, expected, rtol=1e-5)
+    np.testing.assert_allclose(local, expected, **LOCAL_LOG_LIKELIHOOD_FLOAT32)
     if data["layout"] == "track_one_electrode":
         assert np.isposinf(stored).any()
         assert np.all(np.isneginf(non_local[:, np.isposinf(stored)]))
         assert np.isposinf(unthresholded_rate)
+
+
+# Float64 intensities summed over electrodes against the fit's float32 sum, up to
+# 118 Hz: measured 4.8e-5 absolute, at 0.82 of the float32 rounding bound.
+GROUND_INTENSITY_TOLERANCE = {"rtol": 1e-5, "atol": 1e-40}
+# Float32 non-local log likelihoods against the unthresholded path (up to 95):
+# 0.31 of FLOAT32_ROUNDING on the A100.
+UNTHRESHOLDED_TOLERANCE = {"rtol": 1e-5, "atol": 1e-5}
+# Float32 local log likelihoods (to 1.9e30) against the float64 sum of the
+# unthresholded intensities: 3.9e-8 relative on CPU, 7.7e-6 under XLA's CPU
+# fast math.
+LOCAL_LOG_LIKELIHOOD_FLOAT32 = {"rtol": 1e-5, "atol": 0.0}
 
 
 def test_model_checking_intensity_applies_the_decoder_threshold(coverage):
@@ -409,7 +427,9 @@ def test_model_checking_intensity_applies_the_decoder_threshold(coverage):
     # Float64 here, float32 in the fit: intensities below float32's smallest
     # subnormal (1.4e-45 Hz) are zero there.
     np.testing.assert_allclose(
-        ground, encoding["summed_ground_process_intensity"], rtol=1e-5, atol=1e-40
+        ground,
+        encoding["summed_ground_process_intensity"],
+        **GROUND_INTENSITY_TOLERANCE,
     )
     assert np.all(ground[unresolved] == 0.0)
     old = _encoding_without_threshold(encoding)
@@ -432,7 +452,7 @@ def test_model_checking_intensity_applies_the_decoder_threshold(coverage):
                     )
                 )
         new_ground = electrode.ground_intensity(bins)
-        np.testing.assert_allclose(old_ground, unthresholded, rtol=1e-12)
+        np.testing.assert_allclose(old_ground, unthresholded, **FLOAT64_RELATIVE)
         np.testing.assert_array_equal(old_ground[~unresolved], new_ground[~unresolved])
 
 
@@ -526,8 +546,7 @@ def test_transforms_with_the_background_score_spikes_at_unresolved_positions(
                 loc=reference.location,
                 scale=reference.scale,
             ),
-            rtol=1e-12,
-            atol=1e-15,
+            **FLOAT64_RELATIVE,
         )
 
 
@@ -551,5 +570,5 @@ def test_mdci_with_the_background_scores_a_trajectory_entirely_unresolved(
         coverage["encoding"], 0, *arguments, mark_reference=reference
     )
 
-    np.testing.assert_allclose(v, ircm_v, rtol=1e-12, atol=1e-15)
-    np.testing.assert_allclose(u, spike_times / position_time[-1], rtol=1e-12)
+    np.testing.assert_allclose(v, ircm_v, **FLOAT64_RELATIVE)
+    np.testing.assert_allclose(u, spike_times / position_time[-1], **FLOAT64_RELATIVE)

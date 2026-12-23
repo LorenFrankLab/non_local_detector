@@ -21,6 +21,11 @@ from non_local_detector.core import (
     _safe_log,
     check_converged,
 )
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
+
+# A likelihood ratio of e^10 between two equal-prior states leaves the
+# favored state's posterior at 1 - 4.5e-5; 0.99 checks it is nearly 1.
+CONFIDENT_POSTERIOR_MIN = 0.99
 
 
 class TestNormalize:
@@ -39,7 +44,7 @@ class TestNormalize:
         normalized, _const = _normalize(arr, axis=0)
 
         # Assert
-        assert jnp.allclose(normalized.sum(), 1.0)
+        assert jnp.allclose(normalized.sum(), 1.0, **FLOAT32_ROUNDING)
 
     def test_normalize_returns_normalization_constant(self):
         """Should return the sum as normalization constant."""
@@ -50,7 +55,7 @@ class TestNormalize:
         _normalized, const = _normalize(arr, axis=0)
 
         # Assert
-        assert jnp.allclose(const, 6.0)
+        assert jnp.allclose(const, 6.0, **FLOAT32_ROUNDING)
 
     def test_normalize_preserves_shape(self):
         """Normalized array should have same shape as input."""
@@ -73,7 +78,9 @@ class TestNormalize:
             normalized, _ = _normalize(arr, axis=axis)
             # Sum along the normalized axis should be 1
             sums = normalized.sum(axis=axis)
-            assert jnp.allclose(sums, 1.0), f"Failed for axis {axis}"
+            assert jnp.allclose(sums, 1.0, **FLOAT32_ROUNDING), (
+                f"Failed for axis {axis}"
+            )
 
     def test_normalize_with_very_large_values(self):
         """Should handle very large values without overflow."""
@@ -86,11 +93,11 @@ class TestNormalize:
         # Assert: the 6e30 total is representable in float32, so the result
         # must be finite with the proportions preserved.
         assert jnp.all(jnp.isfinite(normalized))
-        assert jnp.allclose(const, 6e30, rtol=1e-6)
-        assert jnp.allclose(normalized.sum(), 1.0)
-        assert jnp.allclose(normalized[0], 1.0 / 6.0, rtol=1e-4)
-        assert jnp.allclose(normalized[1], 2.0 / 6.0, rtol=1e-4)
-        assert jnp.allclose(normalized[2], 3.0 / 6.0, rtol=1e-4)
+        assert jnp.allclose(const, 6e30, **FLOAT32_ROUNDING)
+        assert jnp.allclose(normalized.sum(), 1.0, **FLOAT32_ROUNDING)
+        assert jnp.allclose(normalized[0], 1.0 / 6.0, **FLOAT32_ROUNDING)
+        assert jnp.allclose(normalized[1], 2.0 / 6.0, **FLOAT32_ROUNDING)
+        assert jnp.allclose(normalized[2], 3.0 / 6.0, **FLOAT32_ROUNDING)
 
     def test_normalize_preserves_proportions(self):
         """Normalization should preserve relative proportions."""
@@ -102,8 +109,8 @@ class TestNormalize:
 
         # Assert
         # Original proportions: 10:20:30 = 1:2:3
-        assert jnp.allclose(normalized[1] / normalized[0], 2.0)
-        assert jnp.allclose(normalized[2] / normalized[0], 3.0)
+        assert jnp.allclose(normalized[1] / normalized[0], 2.0, **FLOAT32_ROUNDING)
+        assert jnp.allclose(normalized[2] / normalized[0], 3.0, **FLOAT32_ROUNDING)
 
     @pytest.mark.parametrize(("axis", "const_shape"), [(0, (3,)), (1, (2,))])
     def test_normalize_2d_array(self, axis, const_shape):
@@ -115,7 +122,7 @@ class TestNormalize:
         normalized, const = _normalize(arr, axis=axis)
 
         # Assert
-        assert jnp.allclose(normalized.sum(axis=axis), 1.0)
+        assert jnp.allclose(normalized.sum(axis=axis), 1.0, **FLOAT32_ROUNDING)
         # const shape: the normalized axis is squeezed from (2, 3)
         assert const.shape == const_shape
 
@@ -128,8 +135,8 @@ class TestNormalize:
         normalized, const = _normalize(arr)
 
         # Assert
-        assert jnp.allclose(normalized[0], 1.0)
-        assert jnp.allclose(const, 42.0)
+        assert jnp.allclose(normalized[0], 1.0, **FLOAT32_ROUNDING)
+        assert jnp.allclose(const, 42.0, **FLOAT32_ROUNDING)
 
     def test_normalize_with_negative_values(self):
         """Should handle negative values (though unusual for probabilities)."""
@@ -141,8 +148,8 @@ class TestNormalize:
 
         # Assert
         # Sum is -1 + 2 + 3 = 4
-        assert jnp.allclose(const, 4.0)
-        assert jnp.allclose(normalized.sum(), 1.0)
+        assert jnp.allclose(const, 4.0, **FLOAT32_ROUNDING)
+        assert jnp.allclose(normalized.sum(), 1.0, **FLOAT32_ROUNDING)
 
 
 class TestSafeLog:
@@ -161,7 +168,7 @@ class TestSafeLog:
         expected = jnp.log(x)
 
         # Assert
-        assert jnp.allclose(result, expected)
+        assert jnp.allclose(result, expected, **FLOAT32_RELATIVE)
 
     def test_safe_log_of_zero_returns_negative_inf(self):
         """Zero should return -inf (valid in log probability space)."""
@@ -226,7 +233,7 @@ class TestSafeLog:
             assert jnp.isinf(result[0])
             assert result[0] < 0
         elif expected_result == "zero":
-            assert jnp.allclose(result[0], 0.0)
+            assert jnp.allclose(result[0], 0.0, **FLOAT32_RELATIVE)
         elif expected_result == "finite_positive":
             # Must not be NaN; may overflow to +inf in float32
             assert not jnp.isnan(result[0])
@@ -254,7 +261,7 @@ class TestSafeLog:
         result = _safe_log(x)
 
         # Assert
-        assert jnp.allclose(result, 0.0)
+        assert jnp.allclose(result, 0.0, **FLOAT32_RELATIVE)
 
     def test_safe_log_vectorization(self):
         """Should handle vectorized operations correctly."""
@@ -286,7 +293,7 @@ class TestDivideSafe:
         expected = a / b
 
         # Assert
-        assert jnp.allclose(result, expected)
+        assert jnp.allclose(result, expected, **FLOAT32_ROUNDING)
 
     def test_divide_safe_by_zero_returns_zero(self):
         """Division by zero should return zero, not inf."""
@@ -323,8 +330,8 @@ class TestDivideSafe:
 
         # Assert
         assert result.shape == (2, 3)
-        assert jnp.allclose(result[0], jnp.array([0.5, 1.0, 1.5]))
-        assert jnp.allclose(result[1], jnp.array([0.25, 0.5, 0.75]))
+        assert jnp.allclose(result[0], jnp.array([0.5, 1.0, 1.5]), **FLOAT32_ROUNDING)
+        assert jnp.allclose(result[1], jnp.array([0.25, 0.5, 0.75]), **FLOAT32_ROUNDING)
 
     def test_divide_safe_preserves_shape(self):
         """Output shape should match broadcasted shape."""
@@ -348,9 +355,9 @@ class TestDivideSafe:
         result = _divide_safe(a, b)
 
         # Assert
-        assert jnp.allclose(result[0], 0.5)
+        assert jnp.allclose(result[0], 0.5, **FLOAT32_ROUNDING)
         assert result[1] == 0.0
-        assert jnp.allclose(result[2], 0.75)
+        assert jnp.allclose(result[2], 0.75, **FLOAT32_ROUNDING)
         assert result[3] == 0.0
 
     def test_divide_safe_no_nans_or_infs(self):
@@ -378,7 +385,7 @@ class TestDivideSafe:
         result = _divide_safe(a, b)
 
         # Assert
-        assert jnp.allclose(result, jnp.array([-2.0, -2.0]))
+        assert jnp.allclose(result, jnp.array([-2.0, -2.0]), **FLOAT32_ROUNDING)
 
 
 class TestConditionOn:
@@ -398,7 +405,7 @@ class TestConditionOn:
 
         # Assert
         assert conditioned[1] > conditioned[0]
-        assert conditioned[1] > 0.99  # Should be nearly 1
+        assert conditioned[1] > CONFIDENT_POSTERIOR_MIN
 
     def test_condition_on_returns_marginal_likelihood(self):
         """Second return value should be marginal log likelihood."""
@@ -412,7 +419,7 @@ class TestConditionOn:
         # Assert
         # Marginal = sum(prior * likelihood) = 0.5*0.2 + 0.5*0.8 = 0.5
         expected = jnp.log(0.5)
-        assert jnp.allclose(marginal, expected, rtol=1e-5)
+        assert jnp.allclose(marginal, expected, **FLOAT32_ROUNDING)
 
     def test_condition_on_handles_uniform_likelihood(self):
         """Uniform likelihood should preserve prior."""
@@ -424,7 +431,7 @@ class TestConditionOn:
         conditioned, _ = _condition_on(probs, ll)
 
         # Assert
-        assert jnp.allclose(conditioned, probs)
+        assert jnp.allclose(conditioned, probs, **FLOAT32_ROUNDING)
 
     def test_condition_on_multiple_states(self):
         """Should work with more than 2 states."""
@@ -438,7 +445,7 @@ class TestConditionOn:
 
         # Assert
         assert conditioned.shape == (n_states,)
-        assert jnp.allclose(conditioned.sum(), 1.0)
+        assert jnp.allclose(conditioned.sum(), 1.0, **FLOAT32_ROUNDING)
         # Posterior should favor higher likelihood states
         assert conditioned[-1] > conditioned[0]
 
@@ -470,8 +477,8 @@ class TestConditionOn:
         marginal = unnormalized.sum()
         expected_posterior = unnormalized / marginal
 
-        assert jnp.allclose(posterior, expected_posterior)
-        assert jnp.allclose(jnp.exp(log_marginal), marginal)
+        assert jnp.allclose(posterior, expected_posterior, **FLOAT32_ROUNDING)
+        assert jnp.allclose(jnp.exp(log_marginal), marginal, **FLOAT32_ROUNDING)
 
 
 class TestCheckConverged:

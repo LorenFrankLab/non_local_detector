@@ -22,6 +22,7 @@ from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     _SORTED_SPIKES_ALGORITHMS,
 )
+from tests.conftest import EXACT, FLOAT64_ROUNDING
 from tests.likelihoods.conftest import training_mark_references
 
 FS = 500.0
@@ -86,7 +87,7 @@ def corner_track():
         graph_environment.place_bin_centers_, linear_environment.place_bin_centers_
     )
     linearized = graph_environment._linear_position(xy)
-    np.testing.assert_allclose(linearized, linear, atol=1e-10)
+    np.testing.assert_allclose(linearized, linear, **FLOAT64_ROUNDING)
     return {
         "time": time,
         "xy": xy,
@@ -148,6 +149,11 @@ def _fit_and_predict(algorithm, data, environment, position):
     return encoding, np.asarray(log_likelihood)
 
 
+# EM iterations amplify the inputs' rounding past the float32 bound, and EM can
+# take another path on another platform (about 70 times the measured gap).
+GMM_EM_PATH_TOLERANCE = {"rtol": 5e-4, "atol": 0.0}
+
+
 @pytest.mark.parametrize(
     ("algorithm", "fitted_key", "occupancy_key"),
     [
@@ -171,14 +177,9 @@ def test_two_dimensional_fit_on_graph_equals_linear_fit(
     # The KDE fits are bit-identical. The GMM fits are not: the two inputs gave
     # log likelihoods and ground-process intensities up to 7.2e-6 apart
     # (relative) and log occupancies 1.5e-6 apart (measured; refitting the same
-    # input is bit-identical, as the GMM seed is fixed). EM can take another
-    # path on another platform, hence ~70x headroom. A linearization error
+    # input is bit-identical, as the GMM seed is fixed). A linearization error
     # moves these quantities by O(1).
-    tolerance = (
-        {"rtol": 5e-4, "atol": 0.0}
-        if algorithm == "clusterless_gmm"
-        else {"rtol": 0.0, "atol": 0.0}
-    )
+    tolerance = GMM_EM_PATH_TOLERANCE if algorithm == "clusterless_gmm" else EXACT
     np.testing.assert_allclose(
         np.asarray(from_xy[occupancy_key]),
         np.asarray(from_linear[occupancy_key]),

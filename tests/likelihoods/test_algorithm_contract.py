@@ -46,6 +46,7 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
 )
 from non_local_detector.model_format import read_model_summary
 from non_local_detector.models.base import ClusterlessDetector
+from tests.conftest import FLOAT32_ROUNDING
 from tests.models._helpers import ALGORITHMS, _decoder, type_violations
 
 pytestmark = [
@@ -545,7 +546,7 @@ def test_predict_reads_execution_settings_changed_after_fitting(
     setattr(decoder, name, {**params, **changed})
     after = log_likelihood()
     assert received[-1] == {**fitted, **changed}
-    np.testing.assert_allclose(after, before, rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(after, before, **FLOAT32_ROUNDING)
 
     setattr(decoder, name, {**params, **_CHANGED_FIT_PARAMETER[algorithm]})
     np.testing.assert_array_equal(log_likelihood(), before)

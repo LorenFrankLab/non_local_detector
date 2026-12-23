@@ -16,7 +16,16 @@ from non_local_detector.likelihoods.clusterless_diffusion import (
 from non_local_detector.likelihoods.common import (
     padded_spike_count,
 )
+from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods.conftest import training_mark_references
+
+# Fits under different memory budgets group the float32 sums differently:
+# 9.3e-6 at magnitudes up to 22 (0.47 of FLOAT32_ROUNDING here, too close to it
+# for that default).
+MEMORY_BUDGET_RTOL = 1e-5
+# Ground intensities as fractions of the peak: 5e-7 (0.50 of FLOAT32_ROUNDING
+# here, too close to it for that default).
+PEAK_FRACTION_ATOL = 1e-5
 
 
 @pytest.fixture(scope="module")
@@ -135,7 +144,9 @@ def test_the_fitted_model_does_not_depend_on_the_memory_budget(
 
     for key in ("occupancy", "summed_ground_process_intensity"):
         assert np.all(np.isfinite(default[key])), key
-        np.testing.assert_allclose(small[key], default[key], rtol=1e-5, err_msg=key)
+        np.testing.assert_allclose(
+            small[key], default[key], rtol=MEMORY_BUDGET_RTOL, err_msg=key
+        )
     _, _, env, spike_times, _ = encoding_recording
     bin_centers = env.place_bin_centers_
     for electrode in range(len(spike_times)):
@@ -147,13 +158,15 @@ def test_the_fitted_model_does_not_depend_on_the_memory_budget(
         # The float32 kernel rounds relative to its peak, so the near-zero
         # intensity far from an electrode's few spikes is compared on the scale
         # of the largest intensity.
+        peak = default_intensity.max()
         np.testing.assert_allclose(
             clusterless_diffusion.electrode_ground_intensity(
                 small, electrode, bin_centers
-            ),
-            default_intensity,
+            )
+            / peak,
+            default_intensity / peak,
             rtol=0,
-            atol=1e-5 * default_intensity.max(),
+            atol=PEAK_FRACTION_ATOL,
             err_msg=f"electrode {electrode}",
         )
 
@@ -258,4 +271,4 @@ def test_a_smaller_memory_budget_only_changes_the_tiling(
         for budget in (encoding["memory_budget"], small_budget)
     )
     assert np.all(np.isfinite(default))
-    np.testing.assert_allclose(small, default, rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(small, default, **FLOAT32_ROUNDING)

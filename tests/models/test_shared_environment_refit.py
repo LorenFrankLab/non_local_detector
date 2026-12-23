@@ -8,6 +8,7 @@ first detector's grid, and its decodes, unchanged.
 import numpy as np
 
 from non_local_detector import Environment, SortedSpikesDecoder, Uniform
+from tests.conftest import FLOAT64_ROUNDING
 
 
 def _decoder(environment):
@@ -38,7 +39,9 @@ def test_detectors_sharing_an_environment_keep_their_own_grids():
     )
     assert np.isfinite(second_result.log_likelihood.values).all()
     np.testing.assert_allclose(
-        second.environments_[0].place_bin_centers_, first_centers + 37.0
+        second.environments_[0].place_bin_centers_,
+        first_centers + 37.0,
+        **FLOAT64_ROUNDING,
     )
 
     # The first detector's grid and decodes are unchanged.

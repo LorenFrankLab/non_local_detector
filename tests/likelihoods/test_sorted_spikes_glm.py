@@ -24,9 +24,74 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_spline_predict_matrix,
     predict_sorted_spikes_glm_log_likelihood,
 )
+from tests.conftest import (
+    EXACT,
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    assert_finite_allclose,
+    assert_within,
+)
 from tests.likelihoods._sorted_spikes_helpers import (
     dot_general_precisions,
 )
+
+# Place fields fit in cm and in m: up to 5.7e-6 apart at rates up to 16 on JAX
+# 0.12.1 (1.02x FLOAT32_ROUNDING; 0.39 of rtol 1e-6, atol 1e-5). The
+# optimizer's rescaled iterates round differently, and their count and
+# magnitudes are inside the fit.
+RESCALED_FIT_TOLERANCE = {"rtol": 1e-4, "atol": 1e-5}
+
+# The penalty sums terms scaled by powers of the smoothness length (15**3 for
+# the Laplacian term), which cancel to entries near 1, so the two grids'
+# assemblies differ by thousands of eps of the result; the terms' own magnitude
+# is not exposed to derive a bound from, so the bound is set from the measured
+# difference.
+DEGENERATE_GRID_PENALTY_TOLERANCE = {"rtol": 1e-12, "atol": 1e-12}
+
+# Newton fits against a closed-form optimum (the rate floor, a constant-rate
+# MLE): optimizer stopping and float32 coefficients, not rounding.
+CLOSED_FORM_OPTIMUM_RTOL = 1e-5
+# Fits against an optimum reached through a penalty, a warm start or the
+# score equation: the Newton gradient stopping tolerance.
+OPTIMIZER_STOPPING_RTOL = 1e-4
+OPTIMUM_COEFFICIENT_ATOL = 1e-3
+KKT_GRADIENT_ATOL = 1e-4
+# Warm- and cold-started fits stop at different points near one optimum.
+WARM_COLD_START_TOL = {"rtol": 1e-4, "atol": 1e-4}
+# A fit stopped at GLM_GRADIENT_TOL is within about 1.7e-4 nats of the
+# float64 optimum here (see the test's docstring).
+FLOAT64_OPTIMUM_LOG_RATE_ATOL = 3e-4
+# scipy's float64 BFGS is an independent optimizer: coefficients agree to its
+# stopping point, and the fit's objective is no worse than BFGS's.
+BFGS_REFERENCE_TOL = {"rtol": 1e-3, "atol": 1e-3}
+# Newton solves on the device against solves on the host: float64 rounding in
+# the solves, a few float32 ulps of the coefficients; bit-identical on the
+# CPUs measured, but the two are separately compiled programs.
+SOLVE_PLACEMENT_TOLERANCE = {"rtol": 0.0, "atol": 1e-5}
+BFGS_OBJECTIVE_SLACK = 1e-6
+# Reordered float32 sums stop the Newton steps at different points of a flat
+# optimum: coefficients agree to about 1e-3.
+NEWTON_STOP_COEFFICIENT_ATOL = 2e-3
+# The float64 objective at those stopping points: a 2e-4 coefficient
+# perturbation changes it by about 1.7e-7.
+NEWTON_STOP_OBJECTIVE_ATOL = 1e-8
+# Least-squares directions converge less tightly than Newton steps (objectives
+# 4e-8 apart on Linux CI).
+LEAST_SQUARES_OBJECTIVE_ATOL = 1e-7
+# Effect sizes: weights, the penalty's scaling and the penalty matrix change
+# the fit by more than these; a reset cell's intercept moves by more than 1.
+WEIGHTED_FIT_DIFFERENCE_RTOL = 0.1
+PENALTY_SCALING_EFFECT_MIN = 0.05
+PENALTY_MATRIX_EFFECT_MIN = 1e-3
+RESET_INTERCEPT_SHIFT_MIN = 1.0
+# Statistical recovery of simulated place-field centers.
+FIELD_PEAK_ERROR_CM = 2.0
+# The smoothness prior at least halves the roughness and gains at least 50
+# nats of held-out log likelihood over a ridge-only fit.
+ROUGHNESS_RATIO_MAX = 0.5
+HELD_OUT_GAIN_MIN_NATS = 50.0
 
 
 @pytest.fixture
@@ -87,7 +152,7 @@ class TestSplineDesignMatrix:
         design_matrix = make_spline_design_matrix(position, place_bin_edges)
 
         # Assert
-        assert np.allclose(design_matrix[:, 0], 1.0)
+        assert np.allclose(design_matrix[:, 0], 1.0, **FLOAT64_ROUNDING)
 
     def test_make_spline_predict_matrix_handles_nan_positions(self):
         """Should handle NaN positions gracefully."""
@@ -138,7 +203,9 @@ class TestPoissonRegression:
         # With no spikes, the rate is the EPS floor everywhere (measured: exactly
         # EPS; a fit with one spike per bin gives rates near 1 Hz).
         predicted_rate = np.exp(design_matrix @ np.asarray(coefficients))
-        np.testing.assert_allclose(predicted_rate, EPS, rtol=1e-5, atol=0.0)
+        np.testing.assert_allclose(
+            predicted_rate, EPS, rtol=CLOSED_FORM_OPTIMUM_RTOL, atol=0.0
+        )
 
     def test_fit_poisson_regression_with_zero_exposure(self):
         """No exposure yields finite EPS-floor rates even if counts are nonzero."""
@@ -154,7 +221,9 @@ class TestPoissonRegression:
         assert coefficients.shape == (design_matrix.shape[1],)
         assert np.all(np.isfinite(coefficients))
         predicted_rate = np.exp(design_matrix @ np.asarray(coefficients))
-        np.testing.assert_allclose(predicted_rate, EPS, rtol=1e-5, atol=0.0)
+        np.testing.assert_allclose(
+            predicted_rate, EPS, rtol=CLOSED_FORM_OPTIMUM_RTOL, atol=0.0
+        )
 
     @pytest.mark.parametrize("weight_scale", [1.0, 1e-8])
     def test_fit_poisson_regression_preserves_small_positive_exposure(
@@ -176,7 +245,9 @@ class TestPoissonRegression:
 
         assert np.all(np.isfinite(coefficients))
         predicted_rate = np.exp(design_matrix @ np.asarray(coefficients))
-        np.testing.assert_allclose(predicted_rate, 2.0, rtol=1e-5, atol=0.0)
+        np.testing.assert_allclose(
+            predicted_rate, 2.0, rtol=CLOSED_FORM_OPTIMUM_RTOL, atol=0.0
+        )
 
     def test_fit_poisson_regression_with_uniform_spikes(self):
         """A spatially uniform count gives an intercept-only fit at that rate."""
@@ -196,8 +267,10 @@ class TestPoissonRegression:
         # Constant counts of 5 per unit exposure, with the penalty only on the
         # non-intercept terms: the optimum is exactly beta = (log 5, 0, ..., 0).
         coefficients = np.asarray(coefficients)
-        np.testing.assert_allclose(coefficients[1:], 0.0, atol=1e-3)
-        np.testing.assert_allclose(np.exp(coefficients[0]), 5.0, rtol=1e-4)
+        np.testing.assert_allclose(coefficients[1:], 0.0, atol=OPTIMUM_COEFFICIENT_ATOL)
+        np.testing.assert_allclose(
+            np.exp(coefficients[0]), 5.0, rtol=OPTIMIZER_STOPPING_RTOL
+        )
 
     def test_fit_poisson_regression_respects_weights(self):
         """Weighting should affect fit."""
@@ -219,7 +292,9 @@ class TestPoissonRegression:
         coef_skewed = fit_poisson_regression(design_matrix, spikes, weights_skewed)
 
         # Assert - coefficients should differ
-        assert not jnp.allclose(coef_uniform, coef_skewed, rtol=0.1)
+        assert not jnp.allclose(
+            coef_uniform, coef_skewed, rtol=WEIGHTED_FIT_DIFFERENCE_RTOL
+        )
 
     def test_glm_unconverged_fit_warned(self, monkeypatch):
         """A fit stopped with a large gradient emits a ``UserWarning``."""
@@ -385,7 +460,7 @@ def test_fit_converges_whatever_order_float32_sums_the_rows(
             design_matrix @ fitted.T,
             optimum_log_rate,
             rtol=0,
-            atol=3e-4,
+            atol=FLOAT64_OPTIMUM_LOG_RATE_ATOL,
             err_msg=f"row order seed {seed}",
         )
 
@@ -495,7 +570,7 @@ def test_step_change_of_the_data_term_applies_the_rate_floor():
     summation_rounding = (
         2 * np.finfo(np.float32).eps * np.sqrt(n_rows) * np.abs(terms).sum(axis=1)
     )
-    assert np.all(np.abs(np.asarray(change) - terms.sum(axis=1)) <= summation_rounding)
+    assert_within(change, terms.sum(axis=1), rtol=0, atol=summation_rounding)
 
 
 class TestBatchedPoissonRegression:
@@ -544,8 +619,11 @@ class TestBatchedPoissonRegression:
             reference = minimize(
                 objective, x0, args=(y,), method="BFGS", options={"gtol": 1e-10}
             ).x
-            np.testing.assert_allclose(actual[cell], reference, rtol=1e-3, atol=1e-3)
-            assert objective(actual[cell], y) <= objective(reference, y) + 1e-6
+            assert_finite_allclose(actual[cell], reference, BFGS_REFERENCE_TOL)
+            assert (
+                objective(actual[cell], y)
+                <= objective(reference, y) + BFGS_OBJECTIVE_SLACK
+            )
 
     def test_batched_rows_match_single_cell_fits(self, problem):
         """Batching all cells reaches the single-cell optimum.
@@ -575,7 +653,7 @@ class TestBatchedPoissonRegression:
             _poisson_objective64(design_matrix, spikes, weights, batched, l2_penalty),
             _poisson_objective64(design_matrix, spikes, weights, single, l2_penalty),
             rtol=0,
-            atol=1e-8,
+            atol=NEWTON_STOP_OBJECTIVE_ATOL,
         )
 
     def test_row_blocks_and_padding_do_not_change_the_fit(self, problem, monkeypatch):
@@ -606,7 +684,7 @@ class TestBatchedPoissonRegression:
             _poisson_objective64(design_matrix, spikes, weights, blocked, l2_penalty),
             _poisson_objective64(design_matrix, spikes, weights, whole, l2_penalty),
             rtol=0,
-            atol=1e-8,
+            atol=NEWTON_STOP_OBJECTIVE_ATOL,
         )
 
     def test_penalty_does_not_grow_with_recording_length(self, problem):
@@ -627,11 +705,13 @@ class TestBatchedPoissonRegression:
         once = np.asarray(
             fit_poisson_regressions(design_matrix, spikes, weights, l2_penalty / k)
         )
-        np.testing.assert_allclose(repeated, once, rtol=0, atol=2e-3)
+        np.testing.assert_allclose(
+            repeated, once, rtol=0, atol=NEWTON_STOP_COEFFICIENT_ATOL
+        )
         unscaled = np.asarray(
             fit_poisson_regressions(design_matrix, spikes, weights, l2_penalty)
         )
-        assert np.abs(unscaled - once).max() > 0.05
+        assert np.abs(unscaled - once).max() > PENALTY_SCALING_EFFECT_MIN
 
     def test_unsupported_basis_function_stays_at_zero(self, problem):
         """A basis function with no weighted support is set only by the penalty."""
@@ -642,7 +722,7 @@ class TestBatchedPoissonRegression:
         coefficients = np.asarray(
             fit_poisson_regressions(design_matrix, spikes, weights, 1e-3)
         )
-        np.testing.assert_allclose(coefficients[:, -1], 0.0, atol=1e-6)
+        np.testing.assert_allclose(coefficients[:, -1], 0.0, **FLOAT32_ROUNDING)
 
     def test_singular_newton_system_warns_and_reaches_the_optimum(self, problem):
         """Without a penalty, an unsupported basis function makes every
@@ -672,7 +752,7 @@ class TestBatchedPoissonRegression:
             ),
             _poisson_objective64(design_matrix, spikes, weights, reference, 0.0),
             rtol=0,
-            atol=1e-7,
+            atol=LEAST_SQUARES_OBJECTIVE_ATOL,
         )
 
     @pytest.mark.parametrize(
@@ -706,7 +786,7 @@ class TestBatchedPoissonRegression:
         device, device_singular = fit()
         # The solves differ at most by float64 rounding, a few float32 ulps of
         # the coefficients after the Newton steps.
-        np.testing.assert_allclose(device, host, rtol=0, atol=1e-5)
+        np.testing.assert_allclose(device, host, **SOLVE_PLACEMENT_TOLERANCE)
         assert device_singular == host_singular
         assert bool(host_singular) == unsupported_column
 
@@ -780,7 +860,9 @@ class TestBatchedPoissonRegression:
         host_warm = fit(counts, initial_coefficients=warm, max_steps=1)
         device_warm = fit(device_counts, initial_coefficients=warm, max_steps=1)
         np.testing.assert_array_equal(device_warm, host_warm)
-        assert np.abs(host_warm[2] - warm[2]).max() > 1.0  # the cell was reset
+        assert (
+            np.abs(host_warm[2] - warm[2]).max() > RESET_INTERCEPT_SHIFT_MIN
+        )  # the cell was reset
 
     @pytest.fixture
     def device_newton_chunks(self, monkeypatch):
@@ -863,7 +945,7 @@ class TestBatchedPoissonRegression:
         ) / weight_sum
         expected = -np.linalg.solve(hessian[:3], gradient[:3, :, None])[..., 0]
         # float64 rounding of well-conditioned 5 x 5 solves: observed 1e-16.
-        np.testing.assert_allclose(direction[:3], expected, rtol=1e-12, atol=0)
+        np.testing.assert_allclose(direction[:3], expected, **FLOAT64_RELATIVE)
         assert not np.any(np.isfinite(direction[3:]))
 
     def test_device_newton_solve_takes_the_penalty_matrix(self, problem, monkeypatch):
@@ -889,10 +971,10 @@ class TestBatchedPoissonRegression:
         host = fit()
         monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda array: True)
         device = fit()
-        np.testing.assert_allclose(device, host, rtol=0, atol=1e-5)
+        np.testing.assert_allclose(device, host, **SOLVE_PLACEMENT_TOLERANCE)
         # The penalty is in effect: the ridge-only fit differs.
         ridge = np.asarray(fit_poisson_regressions(design_matrix, spikes, weights))
-        assert np.max(np.abs(ridge - host)) > 1e-3
+        assert np.max(np.abs(ridge - host)) > PENALTY_MATRIX_EFFECT_MIN
 
 
 def _fit_encoding(env, data, **kwargs):
@@ -958,7 +1040,9 @@ class TestLogRatePrior:
         (l2_penalty,) = penalties
         coefficient_variance = 1.0 / (2.0 * l2_penalty)
         implied_variance = coefficient_variance * np.sum(spline**2, axis=1)
-        np.testing.assert_allclose(implied_variance.mean(), prior_std**2, rtol=1e-6)
+        np.testing.assert_allclose(
+            implied_variance.mean(), prior_std**2, **FLOAT32_RELATIVE
+        )
 
     def test_intercept_only_basis_has_no_penalty(self):
         assert sorted_spikes_glm.log_rate_prior_l2_penalty(np.ones((5, 1))) == 0.0
@@ -1113,7 +1197,7 @@ class TestWeightedEventOwnership:
         np.testing.assert_allclose(
             np.exp(coefficients[0]),
             weighted_counts.sum() / exposure.sum(),
-            rtol=1e-5,
+            rtol=CLOSED_FORM_OPTIMUM_RTOL,
         )
 
     def test_mask_transition_events_stay_on_exposed_rows(
@@ -1133,7 +1217,9 @@ class TestWeightedEventOwnership:
         encoding = _fit_glm(line_env_100cm, position_time, position, spike_times, mask)
 
         ((event_counts, exposure),) = captured
-        np.testing.assert_allclose(event_counts, [0.0, 1.0, 0.0, 1.5, 0.0])
+        np.testing.assert_allclose(
+            event_counts, [0.0, 1.0, 0.0, 1.5, 0.0], **FLOAT64_RELATIVE
+        )
         np.testing.assert_array_equal(exposure, mask)
         assert np.all(np.isfinite(encoding["place_fields"]))
         log_likelihood = predict_sorted_spikes_glm_log_likelihood(
@@ -1168,7 +1254,7 @@ class TestWeightedEventOwnership:
         np.testing.assert_allclose(
             event_counts.sum(),
             np.interp(spike_times, position_time, weights).sum(),
-            rtol=1e-12,
+            **FLOAT64_RELATIVE,
         )
         np.testing.assert_array_equal(event_counts[weights == 0.0], 0.0)
         assert np.all(np.isfinite(encoding["place_fields"]))
@@ -1190,7 +1276,9 @@ class TestWeightedEventOwnership:
         )
 
         ((event_counts, _),) = captured
-        np.testing.assert_allclose(event_counts, [1.75, 1.25, 0.0, 0.25, 2.75])
+        np.testing.assert_allclose(
+            event_counts, [1.75, 1.25, 0.0, 0.25, 2.75], **FLOAT64_RELATIVE
+        )
 
 
 def _corner_track_data(environment_name="corner", seed=0):
@@ -1255,10 +1343,10 @@ def test_track_graph_fit_linearizes_two_dimensional_position():
     from_linear = fit(linear)
 
     np.testing.assert_allclose(
-        from_xy["place_fields"], from_linear["place_fields"], rtol=1e-6
+        from_xy["place_fields"], from_linear["place_fields"], **FLOAT32_RELATIVE
     )
     np.testing.assert_allclose(
-        from_xy["coefficients"], from_linear["coefficients"], rtol=1e-6, atol=1e-8
+        from_xy["coefficients"], from_linear["coefficients"], **FLOAT32_RELATIVE
     )
 
 
@@ -1283,7 +1371,7 @@ def test_detector_fits_glm_on_a_track_graph():
     linear_centers = detector.environments_[0].place_bin_centers_.ravel()
     assert np.all(np.isfinite(place_fields))
     for center, field in zip(place_centers, place_fields, strict=True):
-        assert abs(linear_centers[np.argmax(field)] - center) < 2.0
+        assert abs(linear_centers[np.argmax(field)] - center) < FIELD_PEAK_ERROR_CM
 
 
 def test_place_field_rates_request_highest_precision():
@@ -1310,7 +1398,7 @@ def test_place_field_rates_request_highest_precision():
     np.testing.assert_allclose(
         sorted_spikes_glm.glm_rates(design, coefficients),
         np.full((7, 3), np.exp(4.0)),
-        rtol=1e-6,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -1368,7 +1456,7 @@ class TestWarmStartAndPreparedRateMaps:
             assert np.all(loss <= prev_loss + 1e-6)
             prev_loss = loss
 
-        np.testing.assert_allclose(coef, cold, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(coef, cold, **WARM_COLD_START_TOL)
 
     def test_warm_start_recovers_rate_after_silent_cell_gains_spikes(self):
         """A warm-started cell stuck at the rate floor wakes up once it gets spikes.
@@ -1388,7 +1476,9 @@ class TestWarmStartAndPreparedRateMaps:
                 exposure,
             )
         )
-        np.testing.assert_allclose(np.exp(silent_coef[0, 0]), EPS, rtol=1e-5, atol=0.0)
+        np.testing.assert_allclose(
+            np.exp(silent_coef[0, 0]), EPS, rtol=CLOSED_FORM_OPTIMUM_RTOL, atol=0.0
+        )
 
         active_counts = np.ones((1, 5), dtype=np.float32)  # 5 spikes over 5 s = 1 Hz
         warm_coef = np.asarray(
@@ -1403,9 +1493,12 @@ class TestWarmStartAndPreparedRateMaps:
             fit_poisson_regressions(design_intercept, active_counts, exposure)
         )
         np.testing.assert_allclose(
-            np.exp(design_intercept @ warm_coef.T), 1.0, rtol=1e-4, atol=0.0
+            np.exp(design_intercept @ warm_coef.T),
+            1.0,
+            rtol=OPTIMIZER_STOPPING_RTOL,
+            atol=0.0,
         )
-        np.testing.assert_allclose(warm_coef, cold_coef, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(warm_coef, cold_coef, **WARM_COLD_START_TOL)
 
         # Multi-cell, multi-basis case: cell 0 starts silent at floor and gains
         # spikes; cell 1 starts from a good warm start and continues converging.
@@ -1440,7 +1533,7 @@ class TestWarmStartAndPreparedRateMaps:
         cold_multi = np.asarray(
             fit_poisson_regressions(design, counts_next, exp_multi, l2_penalty=0.05)
         )
-        np.testing.assert_allclose(warm_multi, cold_multi, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(warm_multi, cold_multi, **WARM_COLD_START_TOL)
 
 
 class TestSpatialSmoothnessPenalty:
@@ -1461,13 +1554,13 @@ class TestSpatialSmoothnessPenalty:
         coef_matrix = fit_poisson_regressions(
             X, spikes, weights, l2_penalty=999.0, penalty_matrix=P
         )
-        np.testing.assert_allclose(coef_matrix, coef_scalar, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(coef_matrix, coef_scalar, **FLOAT32_ROUNDING)
 
         single_scalar = fit_poisson_regression(X, spikes[0], weights, l2_penalty=lam)
         single_matrix = fit_poisson_regression(
             X, spikes[0], weights, l2_penalty=999.0, penalty_matrix=P
         )
-        np.testing.assert_allclose(single_matrix, single_scalar, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(single_matrix, single_scalar, **FLOAT32_ROUNDING)
 
     def test_matrix_penalty_satisfies_kkt_optimality_and_spike_conservation(self):
         rng = np.random.default_rng(11)
@@ -1489,10 +1582,12 @@ class TestSpatialSmoothnessPenalty:
         rates = np.exp(coef @ X.T)
         # First-order KKT optimality: -(y - w*rate) @ X + 2 * coef @ P == 0
         grad = -((spikes - weights[None, :] * rates) @ X) + 2.0 * (coef @ P)
-        np.testing.assert_allclose(grad / weights.sum(), 0.0, atol=1e-4)
+        np.testing.assert_allclose(grad / weights.sum(), 0.0, atol=KKT_GRADIENT_ATOL)
         # Unpenalized intercept conserves total expected spike count exactly
         np.testing.assert_allclose(
-            (weights[None, :] * rates).sum(axis=1), spikes.sum(axis=1), rtol=1e-4
+            (weights[None, :] * rates).sum(axis=1),
+            spikes.sum(axis=1),
+            rtol=OPTIMIZER_STOPPING_RTOL,
         )
 
     @pytest.mark.parametrize(
@@ -1576,7 +1671,7 @@ class TestSpatialSmoothnessPenalty:
             B = np.asarray(make_spline_predict_matrix(design_info, centers))
             P = rate_map_prior.log_rate_prior_smoothness_penalty(env, design_info, 12.0)
             assert P.shape == (B.shape[1], B.shape[1])
-            np.testing.assert_allclose(P, P.T, atol=1e-12)
+            np.testing.assert_allclose(P, P.T, **FLOAT64_ROUNDING)
             np.testing.assert_array_equal(P[0, :], 0.0)
             np.testing.assert_array_equal(P[:, 0], 0.0)
             eigs = np.linalg.eigvalsh(P[1:, 1:])
@@ -1634,7 +1729,7 @@ class TestSpatialSmoothnessPenalty:
             disable_progress_bar=True,
         )
         np.testing.assert_allclose(
-            enc_cm["place_fields"], enc_m["place_fields"], rtol=1e-4, atol=1e-5
+            enc_cm["place_fields"], enc_m["place_fields"], **RESCALED_FIT_TOLERANCE
         )
 
     def test_degenerate_constant_axis_2d_grid_matches_1d_penalty(self):
@@ -1655,7 +1750,7 @@ class TestSpatialSmoothnessPenalty:
         c2 = env2_deg.place_bin_centers_[env2_deg.is_track_interior_flat_]
         # Only a single constant y-slice is interior, matching the 1-D bins.
         assert np.ptp(c2[:, 1]) == 0.0
-        np.testing.assert_allclose(c2[:, 0], c1[:, 0], atol=1e-12)
+        np.testing.assert_allclose(c2[:, 0], c1[:, 0], **FLOAT64_ROUNDING)
         b1 = sorted_spikes_glm.TensorSplineBasis(c1, env1.place_bin_edges_, 10.0)
         # The same knots along x: the 2-D grid's edges also cover its
         # boundary bins, so give the basis the 1-D extent.
@@ -1665,7 +1760,7 @@ class TestSpatialSmoothnessPenalty:
         b2 = sorted_spikes_glm.TensorSplineBasis(c2, edges2, 10.0)
         p1 = rate_map_prior.log_rate_prior_smoothness_penalty(env1, b1, 15.0)
         p2 = rate_map_prior.log_rate_prior_smoothness_penalty(env2_deg, b2, 15.0)
-        np.testing.assert_allclose(p2, p1, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(p2, p1, **DEGENERATE_GRID_PENALTY_TOLERANCE)
 
     def test_smoothness_prior_reduces_curvature_roughness(self):
         """Every smoothness length fits a less curved log-rate map than the
@@ -1707,7 +1802,7 @@ class TestSpatialSmoothnessPenalty:
             f = np.log(np.asarray(enc["place_fields"][0, env.is_track_interior_flat_]))
             curvature = lap @ (np.sqrt(bin_sizes) * f)
             roughness.append(float(curvature @ curvature))
-        assert max(roughness[1:]) < 0.5 * roughness[0]
+        assert max(roughness[1:]) < ROUGHNESS_RATIO_MAX * roughness[0]
 
     def test_sparse_2d_open_field_held_out_ll_improves_at_default_knots(self):
         rng = np.random.default_rng(31)
@@ -1770,7 +1865,7 @@ class TestSpatialSmoothnessPenalty:
                 )
             )
         )
-        assert ll_smooth > ll_ridge + 50.0
+        assert ll_smooth > ll_ridge + HELD_OUT_GAIN_MIN_NATS
 
     def test_track_graph_and_nld_roundtrip_with_smoothness(self, tmp_path):
         from non_local_detector import SortedSpikesDecoder
@@ -1792,7 +1887,7 @@ class TestSpatialSmoothnessPenalty:
         linear_centers = dec.environments_[0].place_bin_centers_.ravel()
         assert np.all(np.isfinite(pf))
         for center, field in zip(place_centers, pf, strict=True):
-            assert abs(linear_centers[np.argmax(field)] - center) < 2.0
+            assert abs(linear_centers[np.argmax(field)] - center) < FIELD_PEAK_ERROR_CM
 
         path = tmp_path / "smooth_glm.nld"
         dec.save_model(path)
@@ -1801,7 +1896,7 @@ class TestSpatialSmoothnessPenalty:
         r1 = dec.predict(spike_times, time_edges=edges)
         r2 = reloaded.predict(spike_times, time_edges=edges)
         np.testing.assert_allclose(
-            r1.acausal_posterior.values, r2.acausal_posterior.values, rtol=0, atol=0
+            r1.acausal_posterior.values, r2.acausal_posterior.values, **EXACT
         )
 
 
@@ -1963,6 +2058,6 @@ class TestSmoothnessPriorOnPreparedBasis:
         np.testing.assert_allclose(
             smooth.coefficient_penalty(smooth_coef),
             np.einsum("kp,pq,kq->", smooth_coef, smooth.penalty_matrix, smooth_coef),
-            rtol=1e-12,
+            **FLOAT64_RELATIVE,
         )
         assert smooth.coefficient_penalty(smooth_coef) > 0.0
