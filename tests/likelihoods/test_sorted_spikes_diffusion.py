@@ -177,7 +177,7 @@ def test_fit_requires_a_positive_integer_rank(env_2d):
                     "place_fields"
                 ]
             )
-            for rank in (20, np.int64(20))
+            for rank in (np.int8(20), 20)
         )
     )
 

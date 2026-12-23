@@ -6,6 +6,7 @@ interior-bin graph, so a field does not reach across a wall the animal never
 crossed.
 """
 
+import copy
 import pickle
 
 import jax.numpy as jnp
@@ -156,9 +157,16 @@ def test_explicit_mode_count(u_arena):
     assert coefficients.shape == (1, 12)
 
 
-def test_numpy_integer_mode_count(u_arena):
-    basis, _, _ = _fit(u_arena, "eigenmodes", n_rate_map_modes=np.int64(12))
-    assert basis.modes.shape[1] == 12
+@pytest.mark.parametrize("n_modes", [np.int8(13), np.int16(100)])
+def test_numpy_integer_mode_count(u_arena, n_modes):
+    """SciPy would size its workspace, about ``n_modes**2``, in the dtype given
+    it, which overflows these. The arena is copied without its cached modes."""
+    environment = copy.deepcopy(u_arena["environment"])
+    environment.clear_cache()
+    basis, _, _ = _fit(
+        {**u_arena, "environment": environment}, "eigenmodes", n_rate_map_modes=n_modes
+    )
+    assert basis.modes.shape[1] == n_modes
 
 
 @pytest.mark.parametrize("bad_count", [0, -1, 13.0, np.nan, True, "12"])
