@@ -8,7 +8,7 @@ in ``_STORED`` (file name, attribute), plus:
     Each fitted environment (``environments_``): its configuration, and for an
     environment without a track graph the bin ``edges`` and interior mask it
     was fitted with. The grid is rebuilt from these (a track graph's from its
-    configuration alone, and whether its edges were laid out by their measured
+    configuration alone, and whether its edges are laid out by their measured
     lengths). The bin centers and mask are stored too, for reading the grid
     without non_local_detector.
 ``encoding_models``
@@ -45,7 +45,7 @@ import contextlib
 import inspect
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -696,15 +696,13 @@ def _environment_state(environment: Environment, encoder: Encoder, where: str) -
 def _environment_from_state(state: dict[str, Any], decoder: Decoder) -> Environment:
     environment = cast(Environment, decoder.decode(state["config"]))
     edges = [np.asarray(decoder.decode(edge)) for edge in state["edges"]]
-    # Absent from files written before edges were measured: only the layout of
-    # that time gives the bins their models belong to.
-    is_saved_layout = environment.track_graph is not None and not state.get(
-        "has_measured_layout", False
-    )
-    if is_saved_layout:
-        environment = environment._with_grid_before_measured_layouts()
-    elif environment.track_graph is not None:
-        environment.fit_place_grid()
+    if environment.track_graph is not None:
+        if state.get("has_measured_layout", False):
+            environment.fit_place_grid()
+        else:
+            # Absent from files written before edges were measured, whose models
+            # belong to the bins of that layout.
+            environment = environment._with_saved_layout()
     else:
         options: dict[str, Any] = {
             "compute_all_pairs_distances": state["all_pairs_distances"]
@@ -724,10 +722,6 @@ def _environment_from_state(state: dict[str, Any], decoder: Decoder) -> Environm
     }
     if "place_bin_edges" in state:
         stored["place_bin_edges"] = np.asarray(decoder.decode(state["place_bin_edges"]))
-    if is_saved_layout and not _has_stored_grid(environment, stored):
-        # Also absent where measuring the edges changes nothing, and then a
-        # nearly vertical edge has other bins than it had before.
-        environment.fit_place_grid()
     return _with_stored_grid(environment, stored)
 
 
@@ -748,25 +742,6 @@ def _same_within_tolerance(rebuilt: Any, saved: np.ndarray) -> bool:
     )
 
 
-def _has_stored_grid(environment: Environment, stored: dict[str, Any]) -> bool:
-    """Whether every rebuilt grid array matches the one the file stores.
-
-    Within the rebuild tolerance; booleans exactly.
-    """
-    grid = environment.place_grid_
-    return len(stored["edges"]) == len(grid.edges) and all(
-        _same_within_tolerance(rebuilt, saved)
-        for rebuilt, saved in [
-            *zip(grid.edges, stored["edges"], strict=True),
-            *(
-                (getattr(grid, name), saved)
-                for name, saved in stored.items()
-                if name != "edges"
-            ),
-        ]
-    )
-
-
 def _with_stored_grid(environment: Environment, stored: dict[str, Any]) -> Environment:
     """``environment`` with the grid arrays the file stores, exactly.
 
@@ -774,11 +749,27 @@ def _with_stored_grid(environment: Environment, stored: dict[str, Any]) -> Envir
     record an exact hash of them (``environment_grid_fingerprint``). A rebuild
     on another platform can differ in the last bits (``np.interp`` is
     FMA-fused on some), so when every rebuilt array matches its stored value
-    (``_has_stored_grid``), the grid takes the stored values. Otherwise the
-    rebuilt grid is kept, and the environment's fingerprint check refuses to
-    decode.
+    within the rebuild tolerance (booleans exactly), the grid takes the stored
+    values. Otherwise the rebuilt grid is kept, and the environment's
+    fingerprint check refuses to decode.
     """
-    if not _has_stored_grid(environment, stored):
+    grid = environment.place_grid_
+    rebuilt = {
+        "edges": grid.edges,
+        "place_bin_centers": grid.place_bin_centers,
+        "is_track_interior": grid.is_track_interior,
+        "place_bin_edges": grid.place_bin_edges,
+    }
+    if len(stored["edges"]) != len(grid.edges) or not all(
+        _same_within_tolerance(a, b)
+        for a, b in zip(grid.edges, stored["edges"], strict=True)
+    ):
+        return environment
+    if not all(
+        _same_within_tolerance(rebuilt[name], value)
+        for name, value in stored.items()
+        if name != "edges"
+    ):
         return environment
     return environment._replace_place_grid(**stored)
 
@@ -954,6 +945,15 @@ def detector_documents(
         _environment_state(env, encoder, f"environments/{i}")
         for i, env in enumerate(environments)
     ]
+    # Written only where the environment was refitted since its transitions were
+    # built, on a grid saved before edges were measured.
+    for entry, was_measured in zip(
+        state["environments"],
+        detector.state_space_.has_measured_layouts or (False,) * len(environments),
+        strict=True,
+    ):
+        if entry.get("has_measured_layout", False) and not was_measured:
+            entry["transitions_before_measured_layout"] = True
     state["encoding_models"] = [
         {
             "environment_name": key[0],
@@ -1245,8 +1245,9 @@ _MANIFEST_NAMES = frozenset(
     }
 )
 # The fields of each entry of these lists of state.json; an environment holds
-# "place_bin_edges" with a track graph, with "has_measured_layout" where
-# that is so, and the distance options without.
+# "place_bin_edges" with a track graph, with "has_measured_layout" and
+# "transitions_before_measured_layout" where they are so, and the distance
+# options without.
 _ENTRY_FIELDS = {
     "environments": frozenset(
         {
@@ -1256,6 +1257,7 @@ _ENTRY_FIELDS = {
             "edges",
             "place_bin_edges",
             "has_measured_layout",
+            "transitions_before_measured_layout",
             "infer_track_interior",
             "all_pairs_distances",
             "max_dense_distance_bytes",
@@ -1567,6 +1569,14 @@ def _build_detector(
     )
     _rebuild_discrete(detector, values, trust_formulas=trust_formulas)
     _rebuild_state_space(detector, blocks, layout, values)
+    detector.state_space_ = replace(
+        detector.state_space_,
+        has_measured_layouts=tuple(
+            env.place_grid_.has_measured_layout
+            and not entry.get("transitions_before_measured_layout", False)
+            for env, entry in zip(environments, state["environments"], strict=True)
+        ),
+    )
     detector._rebuild_check_ = _RebuildCheck(
         fingerprints,
         list(blocks),

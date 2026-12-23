@@ -8,7 +8,7 @@ them, and only a refit of the whole detector replaces them.
 """
 
 import pickle
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pytest
@@ -30,8 +30,8 @@ from tests.models.test_stored_artifact_compatibility import COMPAT_DATA
 
 FILES = COMPAT_DATA / "main-9e25c50f"
 TRANSITIONS = ("uniform", "empirical")
-# Bins of the saved grid and of a new one, None where that is refused.
-N_BINS = {"exact": (30, 30), "long": (31, 30), "steep": (77, 76), "overlap": (32, None)}
+# Bins of the saved grid and of a new one.
+N_BINS = {"exact": (30, 30), "long": (31, 30), "steep": (77, 76), "overlap": (32, 32)}
 
 
 def _recording(layout):
@@ -73,7 +73,7 @@ def test_a_saved_layout_keeps_its_bins_and_decodes_as_when_saved(
     np.testing.assert_allclose(_decode(again, layout), decoded, **FLOAT32_ROUNDING)
 
 
-@pytest.mark.parametrize("layout", ["long", "steep"])
+@pytest.mark.parametrize("layout", ["long", "steep", "overlap"])
 def test_an_encoding_refit_of_a_saved_layout_with_other_bins_is_refused(layout):
     model = _load(layout, "uniform")
     grid, encoding_model = model.environments_[0].place_grid_, model.encoding_model_
@@ -89,13 +89,31 @@ def test_an_encoding_refit_of_a_saved_layout_with_other_bins_is_refused(layout):
     assert len(model.environments_[0].place_bin_centers_) == N_BINS[layout][1]
 
 
-@pytest.mark.parametrize("pickled", [False, True], ids=["file", "pickle"])
-def test_an_encoding_refit_does_not_keep_transitions_of_the_old_samples(pickled):
+def _as_loaded(model, path):
+    return model
+
+
+def _pickled(model, path):
+    return pickle.loads(pickle.dumps(model))
+
+
+def _saved_again(model, path):
+    model.save_model(path / "again.nld")
+    return SortedSpikesDetector.load_model(path / "again.nld")
+
+
+@pytest.mark.parametrize("form", [_as_loaded, _pickled, _saved_again])
+@pytest.mark.parametrize("refit_environment", [False, True])
+def test_an_encoding_refit_does_not_keep_transitions_of_the_old_samples(
+    refit_environment, form, tmp_path
+):
     """The saved empirical movement counted samples at the end of an arm on the
-    next one, where the refitted encoding models no longer do."""
+    next one, where the refitted encoding models no longer do. Refitting the
+    environment first does not change what the transitions were built on."""
     model = _load("exact", "empirical")
-    if pickled:
-        model = pickle.loads(pickle.dumps(model))
+    if refit_environment:
+        model.environments_[0].fit_place_grid()
+    model = form(model, tmp_path)
     grid, encoding_model = model.environments_[0].place_grid_, model.encoding_model_
 
     with pytest.raises(ValidationError, match="EmpiricalMovement transition") as error:
@@ -141,12 +159,14 @@ class _LabTransition:
 @pytest.mark.parametrize(
     ("transition", "is_refused"),
     [
+        # "" is the default name, not every environment's.
+        (nld.EmpiricalMovement(), False),
         (nld.EmpiricalMovement("arms"), True),
         (_LabTransition("arms"), True),
         (nld.EmpiricalMovement("line"), False),
         (nld.Uniform("arms"), False),
     ],
-    ids=["empirical", "unregistered", "in another environment", "uniform"],
+    ids=["unnamed", "empirical", "unregistered", "in another environment", "uniform"],
 )
 def test_only_transitions_that_counted_the_old_samples_need_a_full_fit(
     transition, is_refused
@@ -154,14 +174,15 @@ def test_only_transitions_that_counted_the_old_samples_need_a_full_fit(
     """Of two environments, only the one whose arms touch counts samples anew."""
     arms = environment("exact")
     arms.environment_name = "arms"
+    line_name = "line" if transition.environment_name else ""
     line = nld.Environment(
-        environment_name="line",
+        environment_name=line_name,
         track_graph=make_track_graph(T_NODES[:3], T_EDGES[:2]),
         edge_order=T_EDGES[:2],
         edge_spacing=0.0,
         place_bin_size=2.0,
     )
-    names = ("arms", "line")
+    names = ("arms", line_name)
     model = nld.ContFragSortedSpikesClassifier(
         environments=[arms, line],
         observation_models=[nld.ObservationModel(name) for name in names],
@@ -178,18 +199,67 @@ def test_only_transitions_that_counted_the_old_samples_need_a_full_fit(
         sampling_frequency=100.0,
     )
     time, position, spike_times = _recording("exact")
-    labels = np.where(time < time[-1] / 2, "arms", "line")
+    labels = np.where(time < time[-1] / 2, "arms", line_name)
     model.fit(time, position, spike_times, environment_labels=labels)
     # As a detector pickled before edges were measured holds them.
     model.environments_ = tuple(
-        fitted._with_grid_before_measured_layouts() for fitted in model.environments_
+        fitted._with_saved_layout() for fitted in model.environments_
     )
+    model.state_space_ = replace(model.state_space_, has_measured_layouts=())
 
     if is_refused:
-        with pytest.raises(ValidationError, match="transition in environment 'arms'"):
+        with pytest.raises(ValidationError, match="transitions in environment 'arms'"):
             model.fit_encoding_model(
                 time, position, spike_times, environment_labels=labels
             )
     else:
         model.fit_encoding_model(time, position, spike_times, environment_labels=labels)
     assert model.environments_[0].place_grid_.has_measured_layout != is_refused
+
+
+def test_a_saved_interior_mask_that_a_new_grid_corrects_needs_a_full_fit():
+    """The stored distance is short by the gap, which masked a bin of the track.
+    The edges meet, so no sample changes arms."""
+    nodes, edges = T_NODES[:3], T_EDGES[:2]
+    track_graph = make_track_graph(nodes, edges)
+    track_graph.edges[0, 1]["distance"] = 19.5
+    model = nld.ContFragSortedSpikesClassifier(
+        environments=nld.Environment(
+            track_graph=track_graph,
+            edge_order=edges,
+            edge_spacing=0.5,
+            place_bin_size=2.0,
+        ),
+        continuous_transition_types=[[nld.Uniform()] * 2] * 2,
+        sorted_spikes_algorithm="sorted_spikes_kde",
+        sampling_frequency=100.0,
+    )
+    time, position, spike_times = _recording("exact")
+    model.fit(time, position, spike_times)
+    (environment,) = model.environments_
+    saved = environment._with_saved_layout()
+    assert environment.is_track_interior_.sum() == 20
+    assert saved.is_track_interior_.sum() == 19
+
+    model.environments_ = (saved,)
+    model.state_space_ = replace(model.state_space_, has_measured_layouts=())
+    with pytest.raises(ValidationError, match="other position bins"):
+        model.fit_encoding_model(time, position, spike_times)
+    assert saved.is_track_interior_.sum() == 19
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_an_encoding_fit_before_any_transitions_uses_the_new_grid(layout):
+    """A detector pickled after ``initialize_environments`` has no transitions
+    that belong to the saved bins."""
+    model = new_detector(layout, nld.EmpiricalMovement())
+    time, position, spike_times = _recording(layout)
+    model.initialize_environments(position)
+    model.environments_ = tuple(env._with_saved_layout() for env in model.environments_)
+    model = pickle.loads(pickle.dumps(model))
+
+    model.fit_encoding_model(time, position, spike_times)
+
+    (environment,) = model.environments_
+    assert environment.place_grid_.has_measured_layout
+    assert len(environment.place_bin_centers_) == N_BINS[layout][1]

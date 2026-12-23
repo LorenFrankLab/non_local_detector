@@ -62,7 +62,11 @@ from non_local_detector.discrete_state_transitions import (
     predict_discrete_state_transitions,
 )
 from non_local_detector.encoding_time import EncodingSupport
-from non_local_detector.environment import Environment, find_environment_by_name
+from non_local_detector.environment import (
+    Environment,
+    PlaceGrid,
+    find_environment_by_name,
+)
 from non_local_detector.exceptions import (
     ConfigurationError,
     DataQualityWarning,
@@ -1566,6 +1570,9 @@ class _DetectorBase(
             transition_operator=operator,
             transition_representation=transition_representation,
             max_dense_transition_bytes=int(max_dense_transition_bytes),
+            has_measured_layouts=tuple(
+                env.place_grid_.has_measured_layout for env in self.environments_
+            ),
         )
         return self
 
@@ -2743,17 +2750,72 @@ class _DetectorBase(
             encoding_model[likelihood_name] = fit_group(environment, group_weights)
         return encoding_model
 
-    def _refuse_transitions_from_fit_data(self, environment: Environment) -> None:
-        """Raise if a transition within ``environment`` was built from fit data.
+    def _require_transitions_of_these_samples(
+        self, grids_before: Sequence[PlaceGrid | None]
+    ) -> None:
+        """Raise if the transitions belong to other bins or samples than new models.
 
-        For an encoding refit that would count samples in other bins than the
-        transition did. An unregistered transition type may read the fit data
-        too (``register_type``), so it counts as one that does.
+        They do if they were built on a grid saved before edges were measured
+        (``StateSpace.has_measured_layouts``), whether the environment was
+        refitted since or is about to be, and that changes its bins, or a
+        transition was built from samples it counts in other bins.
+
+        Parameters
+        ----------
+        grids_before : sequence of PlaceGrid or None, length n_environments
+            Each environment's grid before this refit.
 
         Raises
         ------
         ValidationError
-            Naming the transition.
+            Asking for a refit of the whole detector.
+        """
+        state_space = vars(self).get("state_space_")
+        if state_space is None:
+            return  # no transitions yet
+        for environment, grid_before, was_measured in zip(
+            self.environments_,
+            grids_before,
+            state_space.has_measured_layouts or (False,) * len(grids_before),
+            strict=True,
+        ):
+            if was_measured or environment.track_graph is None:
+                continue
+            name = environment.environment_name
+            transition = self._transition_from_fit_data(name)
+            if not environment._has_bins_of_saved_layout(grid_before):
+                changed = "has other position bins"
+            elif transition is not None and environment._measuring_moves_samples():
+                changed = (
+                    "counts samples at the ends of arms in other bins, and the "
+                    f"{type(transition).__name__} transition was built from them"
+                )
+            else:
+                continue
+            msg = (
+                f"The transitions in environment {name!r} were built by a version "
+                "that laid out the track's edges by their stored distances. A new "
+                f"grid, laid out by the distances between their nodes, {changed}"
+            )
+            raise ValidationError(
+                msg,
+                expected="transitions built on the grid the encoding models are "
+                "refitted on",
+                got="the transitions of the saved model",
+                hint="Refit the whole detector with fit(); its encoding models "
+                "alone cannot be refitted.",
+            )
+
+    def _transition_from_fit_data(self, environment_name: str) -> Any:
+        """Return a transition in the environment that was built from fit data.
+
+        An unregistered transition type may read the fit data too
+        (``register_type``), so it counts as one that does.
+
+        Returns
+        -------
+        transition : ContinuousTransition or None
+            None if there is none.
         """
         from non_local_detector.model_format._registry import spec_for_object
 
@@ -2765,27 +2827,13 @@ class _DetectorBase(
                 spec = spec_for_object(transition)
                 if spec is not None and not spec.block_needs_fit_data:
                     continue
-                if environment.environment_name not in (
-                    transition.environment_name or environment.environment_name,
+                names = {
+                    transition.environment_name,
                     _declared_destination(transition),
-                ):
-                    continue
-                msg = (
-                    f"The {type(transition).__name__} transition in environment "
-                    f"{environment.environment_name!r} was built by a version "
-                    "that counted samples at the end of an arm on the next arm, "
-                    "where edge_spacing leaves no gap between arms that do not "
-                    "meet there"
-                )
-                raise ValidationError(
-                    msg,
-                    expected="transitions that count samples as the refitted "
-                    "encoding models would",
-                    got="transitions from the saved model",
-                    hint="Refit the whole detector with fit(); refitting its "
-                    "encoding models alone would leave these transitions as they "
-                    "were.",
-                )
+                }
+                if names & {None, environment_name}:
+                    return transition
+        return None
 
     @contextmanager
     def _refitting_encoding(self) -> Iterator[None]:
@@ -2798,14 +2846,13 @@ class _DetectorBase(
         Raises
         ------
         ValidationError
-            If samples would be counted in other bins than for the detector's
-            state space, or for a transition built from the fit data.
+            See ``_require_transitions_of_these_samples``.
         """
+        grids_before = [environment._place_grid for environment in self.environments_]
         with ExitStack() as refits:
             for environment in self.environments_:
-                if environment._counts_samples_as_saved():
-                    self._refuse_transitions_from_fit_data(environment)
                 refits.enter_context(environment._refitting_every_model())
+            self._require_transitions_of_these_samples(grids_before)
             yield
 
     @abc.abstractmethod

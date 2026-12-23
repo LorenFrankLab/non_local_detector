@@ -293,10 +293,11 @@ def test_glm_place_fields_do_not_need_a_gap_where_arms_end_on_a_fitting_cell():
     np.testing.assert_allclose(field, gap_field, **REGROUPED_FLOAT32)
 
 
+@pytest.mark.parametrize("node_type", [np.float32, np.float64])
 @pytest.mark.parametrize("edge_spacing", [0.0, 7.3, 15.0])
 @pytest.mark.parametrize("stem", [(50.0, 0.0), (30.0, 55.0), (55.0, 30.0)])
 def test_glm_fitting_cells_do_not_depend_on_where_the_layout_puts_an_arm(
-    stem, edge_spacing
+    stem, edge_spacing, node_type
 ):
     """Samples at the wells of two 30 cm arms, a whole number of fitting cells
     long, start a cell of their own. Subtracting the arm's linear start from
@@ -306,7 +307,9 @@ def test_glm_fitting_cells_do_not_depend_on_where_the_layout_puts_an_arm(
     edge_order = [(0, 1), (1, 2), (1, 3)]
     environment = Environment(
         place_bin_size=2.0,
-        track_graph=make_track_graph([(0.0, 0.0), stem, *wells], edge_order),
+        track_graph=make_track_graph(
+            np.array([(0.0, 0.0), stem, *wells], node_type), edge_order
+        ),
         edge_order=edge_order,
         edge_spacing=edge_spacing,
     ).fit_place_grid()

@@ -379,13 +379,12 @@ class PlaceGrid:
         The track graph's original, bin-edge, bin-center and all nodes
         (track graph only).
     has_measured_layout : bool
-        Whether linear positions differ from those of the stored edge distances
-        alone: edges without a gap are laid out by the distance between their
-        nodes (``_with_measured_edges``), and positions at an end that two edges
-        share only in the layout are kept on their own edge
-        (``_separate_touching_edges``). False where that changes nothing, and
-        for a grid saved before this was done: models fitted on it counted
-        their samples the old way, so they are decoded that way too.
+        Whether the track graph's edges are laid out by ``_measured_layout``,
+        with samples at the ends of an arm kept on it
+        (``_separate_arm_ends``). True for every grid fitted now with a track
+        graph. False for one saved before: models fitted on it belong to its
+        bins and counted their samples that way, so they are decoded that way
+        too.
     """
 
     edges: tuple[np.ndarray, ...]
@@ -533,8 +532,8 @@ class Environment:
     track_graph : networkx.Graph, optional
         Graph representing the 1D spatial topology. If provided, 1D methods are used.
         The ``distance`` of each edge should be the distance between its nodes, as
-        ``track_linearization.make_track_graph`` sets it. If any two consecutive
-        edges have no gap, that distance is used whatever is stored.
+        ``track_linearization.make_track_graph`` sets it: edges are laid out in
+        1D by that distance whatever is stored.
     edge_order : sequence of 2-tuples, optional
         Required if `track_graph` is provided. The order of the edges in 1D
         space: a list or tuple of ``(node1, node2)`` pairs, or an array of
@@ -542,7 +541,8 @@ class Environment:
     edge_spacing : float or sequence of float, optional
         Required if `track_graph` is provided. Spacing between edges: one
         non-negative number, or one per gap (length n_edges - 1) in a list,
-        tuple or array. NumPy numbers are accepted. Defaults to 0. The KDE
+        tuple or array. NumPy numbers are accepted. Defaults to 0, and a gap no
+        wider than 1e-8 counts as 0. The KDE
         likelihoods and ``clusterless_gmm`` smooth along the 1D layout, across
         edges that are apart on the track, unless the gap between those is
         several times wider than the smoothing (``position_std`` for a KDE).
@@ -1017,23 +1017,24 @@ class Environment:
         if key in cache:
             cache.move_to_end(key)
             return cast("np.ndarray", cache[key].copy())
-        edge_order, edge_spacing = self._linearization_arguments()
-        track_graph = _with_edge_ids_in_edges_order(self._layout_graph())
+        track_graph, edge_order, edge_spacing = self._layout()
+        track_graph = _with_edge_ids_in_edges_order(track_graph)
         linearized = get_linearized_position(
             points, track_graph, edge_order=edge_order, edge_spacing=edge_spacing
         )
         # A copy: a view would keep the linearization's other columns alive,
         # outside the bytes counted below.
         result = linearized.linear_position.to_numpy(copy=True)
-        if self._place_grid is None or self._place_grid.has_measured_layout:
-            result = _separate_touching_edges(
+        if not self._has_saved_layout():
+            result = _separate_arm_ends(
                 result,
                 linearized.track_segment_id.to_numpy(),
                 track_graph,
                 edge_order,
                 edge_spacing,
+                self._track_bin_size(),
             )
-        elif any(_touching_edges(track_graph, edge_order, edge_spacing)):
+        elif any(_close_arms(track_graph, edge_order, edge_spacing, _NEGLIGIBLE_GAP)):
             self._warn_that_touching_edges_share_samples()
         cache[key] = result
         while (
@@ -1043,90 +1044,87 @@ class Environment:
             cache.popitem(last=False)
         return cast("np.ndarray", result.copy())
 
-    def _layout_graph(self) -> nx.Graph:
-        """Return the track graph whose edge lengths lay out the linear positions.
+    def _has_saved_layout(self) -> bool:
+        """Whether the grid was saved before ``PlaceGrid.has_measured_layout``."""
+        return (
+            self.track_graph is not None
+            and self._place_grid is not None
+            and not self._place_grid.has_measured_layout
+        )
 
-        See ``_with_measured_edges``. A grid saved before edges were measured
-        keeps the stored lengths it was fitted with.
+    def _layout(self) -> tuple[nx.Graph, list[tuple[Any, ...]], float | list[float]]:
+        """Return the track graph, edge order and gaps that place the edges in 1D.
+
+        Everything that lays out the edges (the grid, the samples, the spline
+        rate maps, plots) takes them from here: ``_measured_layout``, or as they
+        are stored for a grid saved before that.
 
         Returns
         -------
         track_graph : networkx.Graph
+        edge_order : list of tuple, length n_edges
+        edge_spacing : float or list of float, length n_edges - 1
         """
         assert self.track_graph is not None  # only laid out with a track graph
-        if self._place_grid is not None and not self._place_grid.has_measured_layout:
-            return self.track_graph
-        return _with_measured_edges(self.track_graph, *self._linearization_arguments())
+        edge_order, edge_spacing = self._linearization_arguments()
+        if self._has_saved_layout():
+            return self.track_graph, edge_order, edge_spacing
+        return _measured_layout(self.track_graph, edge_order, edge_spacing)
 
-    def _needs_measured_layout(self) -> bool:
-        """Whether a new grid differs from one laid out by stored edge distances.
+    def _track_bin_size(self) -> float:
+        """``place_bin_size`` with a track graph, which takes one number."""
+        return float(cast(float, self.place_bin_size))
 
-        See ``PlaceGrid.has_measured_layout``.
+    def _measuring_moves_samples(self) -> bool:
+        """Whether linear positions differ from those of a grid saved before.
+
+        See ``PlaceGrid.has_measured_layout``. The same bins then hold other
+        samples.
         """
-        layout = self._linearization_arguments()
+        track_graph, edge_order, edge_spacing = _measured_layout(
+            self.track_graph, *self._linearization_arguments()
+        )
         return (
-            any(_touching_edges(self.track_graph, *layout))
-            or _with_measured_edges(self.track_graph, *layout) is not self.track_graph
+            track_graph is not self.track_graph
+            or not np.array_equal(edge_spacing, self._linearization_arguments()[1])
+            or any(
+                _close_arms(
+                    track_graph, edge_order, edge_spacing, self._track_bin_size()
+                )
+            )
         )
 
-    def _counts_samples_as_saved(self) -> bool:
-        """Whether the grid was saved before edges were measured, and differs for it.
+    def _has_bins_of_saved_layout(self, saved: PlaceGrid | None) -> bool:
+        """Whether a grid saved before ``has_measured_layout`` has the grid's bins.
 
-        See ``PlaceGrid.has_measured_layout``.
+        Parameters
+        ----------
+        saved : PlaceGrid or None
+            The grid the environment had. If that is not a saved one, it was
+            refitted since: the saved grid is then rebuilt.
         """
+        if saved is None or saved.has_measured_layout:
+            saved = self._with_saved_layout().place_grid_
+        grid = self.place_grid_
+        (saved_edges,), (edges,) = saved.edges, grid.edges
         return (
-            self._place_grid is not None
-            and not self._place_grid.has_measured_layout
-            and self.track_graph is not None
-            and self._needs_measured_layout()
+            saved_edges.shape == edges.shape
+            # Samples are kept further than this from a boundary.
+            and np.allclose(saved_edges, edges, rtol=0.0, atol=_ARM_END_DISTANCE / 2)
+            and np.array_equal(saved.is_track_interior, grid.is_track_interior)
         )
 
     @contextlib.contextmanager
     def _refitting_every_model(self) -> Iterator[None]:
-        """Count samples on a grid saved before edges were measured as on a new one.
+        """Replace a grid saved before ``has_measured_layout`` by a new one.
 
         For the refit of every model on this environment: a model fitted before
-        no longer matches the grid and is refused at decoding. If the refit
-        fails, the grid stays as it was saved.
-
-        Raises
-        ------
-        ValidationError
-            If a new grid has other bins than the saved one, to which the
-            detector's state space and transitions belong.
+        no longer matches the grid and is refused at decoding. If the body
+        raises, the saved grid is put back.
         """
         saved = self._place_grid
-        if self._counts_samples_as_saved():
-            assert saved is not None  # checked above
-            new = self._fit_track_graph_grid()
-            (saved_edges,), (new_edges,) = saved.edges, new.edges
-            # Samples are kept further than this from a boundary.
-            if (
-                saved_edges.shape != new_edges.shape
-                or not np.allclose(
-                    saved_edges,
-                    new_edges,
-                    rtol=0.0,
-                    atol=_SHARED_BOUNDARY_TOLERANCE / 2,
-                )
-                or not np.array_equal(saved.is_track_interior, new.is_track_interior)
-            ):
-                msg = (
-                    f"The place grid of environment {self.environment_name!r} "
-                    "was saved by a version that laid out the track's edges by "
-                    "their stored distances, which gives other position bins "
-                    "than the distances between their nodes"
-                )
-                raise ValidationError(
-                    msg,
-                    expected=f"the {np.sum(new.is_track_interior)} bins on the "
-                    "track of a new grid",
-                    got=f"{np.sum(saved.is_track_interior)} bins on the track, or "
-                    "as many with other edges",
-                    hint="Refit the whole detector with fit(); its encoding "
-                    "models alone cannot be refitted on this grid.",
-                )
-            self._place_grid = dataclasses.replace(saved, has_measured_layout=True)
+        if self._has_saved_layout():
+            self._place_grid = self._fit_track_graph_grid()
             self.clear_cache()
         try:
             yield
@@ -1167,9 +1165,10 @@ class Environment:
         are taken as already linear and returned unchanged. Without a track
         graph the points are returned unchanged.
 
-        Linearized points at the end of an edge that touches the next one only
-        in the 1-D layout are moved 1e-8 into their own edge, so that they are
-        binned on it. Points given as already linear cannot be told apart there.
+        Linearized points at the end of an edge that is less than a bin from the
+        next one in the 1-D layout, but does not meet it on the track, are moved
+        1e-8 into their own edge, so that they are binned on it. Points given as
+        already linear cannot be told apart there.
 
         Parameters
         ----------
@@ -1813,14 +1812,13 @@ class Environment:
             place_bin_edges_nodes_df=place_bin_edges_nodes_df,
             place_bin_centers_nodes_df=place_bin_centers_nodes_df,
             nodes_df=nodes_df,
-            has_measured_layout=measured and self._needs_measured_layout(),
+            has_measured_layout=measured,
         )
 
-    def _with_grid_before_measured_layouts(self) -> "Environment":
-        """Return a copy fitted to the grid that earlier versions gave it.
+    def _with_saved_layout(self) -> "Environment":
+        """Return a copy with the grid that versions before measured layouts gave.
 
-        For a grid saved without ``PlaceGrid.has_measured_layout``: models
-        fitted on it, and their transitions, belong to its bins.
+        See ``PlaceGrid.has_measured_layout``.
         """
         view = copy.copy(self)
         view._place_grid = self._fit_track_graph_grid(measured=False)
@@ -1844,9 +1842,7 @@ class Environment:
             if ax is None:
                 _, ax = plt.subplots(figsize=(15, 2))
 
-            plot_graph_as_1D(
-                self._layout_graph(), *self._linearization_arguments(), ax=ax
-            )
+            plot_graph_as_1D(*self._layout(), ax=ax)
             # Before fit_place_grid there are no bin edges to draw.
             if self._is_fitted:
                 for edge in self.edges_[0]:
@@ -2708,19 +2704,18 @@ def _segment_index_of_edge_id(track_graph: nx.Graph, edge_id: np.ndarray) -> np.
     )
 
 
-def _with_measured_edges(
+def _measured_layout(
     track_graph: nx.Graph,
     edge_order: list[tuple[Any, ...]],
     edge_spacing: float | list[float],
-) -> nx.Graph:
-    """``track_graph``, or a copy whose edges are as long as their nodes are apart.
+) -> tuple[nx.Graph, list[tuple[Any, ...]], float | list[float]]:
+    """Lay edges out by the distance between their nodes, and drop negligible gaps.
 
-    The layout puts each edge one stored ``distance`` after the start of the
-    one before, while bins and samples lie at their distance from that edge's
-    first node. Without a gap the two have to agree: a distance that is
-    rounded, or summed in float32, puts the end of an edge past the start of
-    the next or short of it. The copy has float64 distances, measured between
-    float64 node positions.
+    The layout puts each edge one ``distance`` and one gap after the start of
+    the one before, while bins and samples lie at their distance from that
+    edge's first node. The two have to agree: a distance that is rounded, or
+    summed in float32, moves the end of an edge past the start of the next or
+    short of it. A gap within rounding of 0 gives no bin of its own.
 
     Parameters
     ----------
@@ -2734,13 +2729,17 @@ def _with_measured_edges(
     Returns
     -------
     track_graph : networkx.Graph
-        ``track_graph`` itself if there is a gap between every two edges or its
-        distances already are the measured ones.
+        ``track_graph`` itself if its distances already are the measured ones in
+        float64, else a copy with float64 positions and distances.
+    edge_order : list of 2-tuples
+        As given.
+    edge_spacing : float or list of float
+        As given, with 0 for a gap no wider than ``_NEGLIGIBLE_GAP``.
     """
-    if len(edge_order) < 2 or np.all(
-        np.asarray(edge_spacing) > _SHARED_BOUNDARY_TOLERANCE
-    ):
-        return track_graph
+    if isinstance(edge_spacing, (int, float)):
+        edge_spacing = 0.0 if edge_spacing <= _NEGLIGIBLE_GAP else edge_spacing
+    else:
+        edge_spacing = [0.0 if gap <= _NEGLIGIBLE_GAP else gap for gap in edge_spacing]
     measured = track_graph.copy()
     is_measured = True
     for _, data in measured.nodes(data=True):
@@ -2753,7 +2752,7 @@ def _with_measured_edges(
             data["distance"], length, rel_tol=0.0, abs_tol=_MEASURED_LENGTH_TOLERANCE
         )
         data["distance"] = length
-    return track_graph if is_measured else measured
+    return track_graph if is_measured else measured, edge_order, edge_spacing
 
 
 def _is_double_precision(value: ArrayLike) -> bool:
@@ -2791,74 +2790,72 @@ def _with_edge_ids_in_edges_order(track_graph: nx.Graph) -> nx.Graph:
     return relabeled
 
 
-# Bin edges this close in linear position, in position units, are one boundary:
-# a gap no wider than this is none. Samples at a boundary between touching edges
-# are kept this far inside their own edge. Well above the rounding of a linear
-# position, far below a bin.
-_SHARED_BOUNDARY_TOLERANCE = 1e-8
+# In position units. A gap between edges no wider than this is no gap: well above
+# the rounding of a linear position, far below a bin.
+_NEGLIGIBLE_GAP = 1e-8
+
+# Samples at the end of an arm are kept this far inside it, in position units,
+# past any rounding of the grid's boundary there.
+_ARM_END_DISTANCE = 1e-8
 
 # An edge's stored distance this close to the distance between its nodes
-# differs from it by rounding only, far less than the tolerance above.
+# differs from it by rounding only, far less than the distance above.
 _MEASURED_LENGTH_TOLERANCE = 1e-10
 
 
-def _touching_edges(
+def _close_arms(
     track_graph: nx.Graph,
     edge_order: list[tuple[Any, ...]],
     edge_spacing: float | list[float],
-) -> Iterator[tuple[float, tuple[Any, ...], tuple[Any, ...]]]:
-    """Consecutive edges that touch in the 1-D layout but not on the track.
-
-    Two edges touch if there is no gap between them, or if the first is longer
-    than its stored distance by the width of the gap, so that its last bin ends
-    where the next edge starts.
+    max_gap: float,
+) -> Iterator[tuple[float, float, tuple[Any, ...], tuple[Any, ...]]]:
+    """Consecutive edges near each other in the 1-D layout that do not meet.
 
     Parameters
     ----------
     track_graph : networkx.Graph
-        Track graph whose nodes have a ``pos`` and whose edges a ``distance``.
+        Track graph whose edges have a ``distance`` attribute.
     edge_order : list of 2-tuples
         Order in which the edges are laid out in 1D.
     edge_spacing : float or list of float
         Spacing between consecutive edges, one value or one per gap.
+    max_gap : float
+        Widest gap between two edges that are near each other.
 
     Yields
     ------
-    boundary : float
-        Linear position the two edges share.
+    end, start : float
+        Linear positions at which the first edge ends and the second starts.
     edge, following : tuple
-        The edges that end and start there.
+        The two edges.
     """
     if isinstance(edge_spacing, (int, float)):
         edge_spacing = [edge_spacing] * (len(edge_order) - 1)
     start = 0.0
     for (edge, following), gap in zip(pairwise(edge_order), edge_spacing, strict=True):
-        distance = track_graph.edges[edge]["distance"]
-        start += distance + gap
-        length = math.dist(*(track_graph.nodes[node]["pos"] for node in edge))
-        is_touching = (
-            gap <= _SHARED_BOUNDARY_TOLERANCE
-            or abs(distance + gap - length) <= _SHARED_BOUNDARY_TOLERANCE
-        )
-        if is_touching and edge[1] != following[0]:
-            yield start, edge, following
+        end = start + float(track_graph.edges[edge]["distance"])
+        start = end + gap
+        if gap <= max_gap and edge[1] != following[0]:
+            yield end, start, edge, following
 
 
-def _separate_touching_edges(
+def _separate_arm_ends(
     linear_position: np.ndarray,
     edge_id: np.ndarray,
     track_graph: nx.Graph,
     edge_order: list[tuple[Any, ...]],
     edge_spacing: float | list[float],
+    place_bin_size: float,
 ) -> np.ndarray:
-    """Move the ends of edges that touch only in the 1-D layout inside their edge.
+    """Move the ends of arms that are close only in the 1-D layout inside their arm.
 
     With no gap between them, the end of an edge and the start of the next
     share a linear position, which on its own no longer tells the two apart.
-    Where they are different places on the track (a well and a junction, for
-    example), points there move ``_SHARED_BOUNDARY_TOLERANCE`` into their own
-    edge, past any rounding of the grid's boundary. All other positions are
-    returned as they are.
+    With a gap, a position at its edge is binned in the gap and from there on
+    the nearest bin center, which can be the other edge's if the gap is narrower
+    than a bin. Where the edges are different places on the track (a well and a
+    junction, for example), points there move ``_ARM_END_DISTANCE`` into their
+    own edge. All other positions are returned as they are.
 
     Parameters
     ----------
@@ -2872,21 +2869,23 @@ def _separate_touching_edges(
         Order in which the edges are laid out in 1D.
     edge_spacing : float or list of float
         Spacing between consecutive edges, one value or one per gap.
+    place_bin_size : float
+        Widest a bin can be.
 
     Returns
     -------
     linear_position : np.ndarray, shape (n_points,)
     """
-    for boundary, edge, following in _touching_edges(
-        track_graph, edge_order, edge_spacing
+    for end, start, edge, following in _close_arms(
+        track_graph, edge_order, edge_spacing, place_bin_size
     ):
         on_edge = edge_id == track_graph.edges[edge]["edge_id"]
         linear_position[on_edge] = np.minimum(
-            linear_position[on_edge], boundary - _SHARED_BOUNDARY_TOLERANCE
+            linear_position[on_edge], end - _ARM_END_DISTANCE
         )
         on_following = edge_id == track_graph.edges[following]["edge_id"]
         linear_position[on_following] = np.maximum(
-            linear_position[on_following], boundary + _SHARED_BOUNDARY_TOLERANCE
+            linear_position[on_following], start + _ARM_END_DISTANCE
         )
     return linear_position
 
@@ -3304,9 +3303,10 @@ def get_track_grid(
         Approximate size of the position bins, in the units of the node
         positions.
     measured : bool, optional
-        By default True. False rebuilds, for a model saved then, the grid that
-        versions gave before edges were laid out by the distance between their
-        nodes (``PlaceGrid.has_measured_layout``).
+        Whether to lay the edges out by the distance between their nodes, by
+        default True. False lays them out by their stored ``distance``, which
+        rebuilds the grid of a model saved when that was done
+        (``PlaceGrid.has_measured_layout``).
 
     Returns
     -------
@@ -3338,7 +3338,9 @@ def get_track_grid(
     """
     n_bins_of_edges = _n_bins_of_edges(track_graph, place_bin_size)
     if measured:
-        track_graph = _with_measured_edges(track_graph, edge_order, edge_spacing)
+        track_graph, edge_order, edge_spacing = _measured_layout(
+            track_graph, edge_order, edge_spacing
+        )
     track_graph_with_bin_centers_edges = make_track_graph_with_bin_centers_edges(
         track_graph, place_bin_size, n_bins_of_edges, measured=measured
     )
@@ -3360,25 +3362,25 @@ def get_track_grid(
 
     # Determine place bin edges and centers.
     # Make sure to remove duplicate nodes from bins with no gaps
-    is_duplicate_edge = (
-        np.abs(np.diff(np.asarray(place_bin_edges_nodes_df.linear_position)))
-        <= _SHARED_BOUNDARY_TOLERANCE
-    )
-    is_duplicate_edge = np.append(is_duplicate_edge, False)
+    if isinstance(edge_spacing, (int, float)):
+        edge_spacing = [edge_spacing] * (len(edge_order) - 1)
+    has_gap = np.asarray(edge_spacing) > 0
+    if measured:
+        # An edge's last bin edge is the next edge's first one.
+        last_bin_edge = np.nonzero(np.diff(place_bin_edges_nodes_df.edge_id))[0]
+        is_duplicate_edge = np.zeros(len(place_bin_edges_nodes_df), dtype=bool)
+        is_duplicate_edge[last_bin_edge[~has_gap]] = True
+    else:
+        is_duplicate_edge = np.append(
+            np.isclose(
+                np.diff(np.asarray(place_bin_edges_nodes_df.linear_position)), 0.0
+            ),
+            False,
+        )
     no_duplicate_place_bin_edges_nodes_df = place_bin_edges_nodes_df.iloc[
         ~is_duplicate_edge
     ]
     place_bin_edges = np.asarray(no_duplicate_place_bin_edges_nodes_df.linear_position)
-    if measured and np.any(np.diff(place_bin_edges) <= 0):
-        msg = "The edges of the track graph overlap in the 1-D layout"
-        raise ValidationError(
-            msg,
-            expected="each edge to end before the next one starts",
-            got="an edge whose stored distance is shorter than the distance "
-            "between its nodes, by more than the gap after it",
-            hint="Set the edge's 'distance' to the distance between its nodes, as "
-            "track_linearization.make_track_graph does, or widen edge_spacing.",
-        )
     place_bin_centers = get_centers(place_bin_edges)
 
     # Compute distance between nodes
@@ -3389,15 +3391,8 @@ def get_track_grid(
         np.diff(no_duplicate_place_bin_edges_nodes_df.edge_id)
     )[0]
 
-    if measured:
-        # There is a bin between two edges unless their ends were one boundary.
-        ends = np.nonzero(np.diff(place_bin_edges_nodes_df.edge_id))[0]
-        is_gap = ~is_duplicate_edge[ends]
-    else:
-        is_gap = np.broadcast_to(np.asarray(edge_spacing) > 0, (len(edge_order) - 1,))
-
     is_track_interior = np.ones_like(place_bin_centers, dtype=bool)
-    not_track = change_edge_ind[is_gap]
+    not_track = change_edge_ind[has_gap]
     is_track_interior[not_track] = False
 
     # Add information about bin centers not on track

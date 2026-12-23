@@ -95,7 +95,7 @@ from non_local_detector.encoding_time import (
     warn_if_no_encoding_exposure,
 )
 from non_local_detector.environment import (
-    _SHARED_BOUNDARY_TOLERANCE,
+    _ARM_END_DISTANCE,
     Environment,
     get_n_bins,
 )
@@ -827,17 +827,10 @@ def make_track_graph_basis(
     basis : TrackGraphBasis
         The spline basis along the branches of the track graph.
     """
-    graph = cast(Any, environment._layout_graph())
-    edge_order = [
-        tuple(edge) for edge in cast(list[tuple[Any, ...]], environment.edge_order)
-    ]
+    layout_graph, edge_order, spacing = environment._layout()
+    graph = cast(Any, layout_graph)
     lengths = np.asarray([float(graph.edges[edge]["distance"]) for edge in edge_order])
-    spacing = cast("float | list[float]", environment.edge_spacing)
-    gaps = (
-        np.full(len(edge_order) - 1, float(cast(float, spacing)))
-        if np.ndim(spacing) == 0
-        else np.asarray(spacing, dtype=float)
-    )
+    gaps = np.broadcast_to(np.asarray(spacing, dtype=float), (len(edge_order) - 1,))
     starts = np.concatenate([[0.0], np.cumsum(lengths[:-1] + gaps)])
     edge_index = {frozenset(edge): index for index, edge in enumerate(edge_order)}
     edge_branches = np.zeros(len(edge_order), dtype=int)
@@ -2751,7 +2744,7 @@ def prepare_rate_map_basis(
             # edge, and cells often start at the edge's end.
             for end in (0.0, emission_design_info.edge_lengths[edge]):
                 offset = np.where(
-                    np.abs(offset - end) < 2 * _SHARED_BOUNDARY_TOLERANCE, end, offset
+                    np.abs(offset - end) < 2 * _ARM_END_DISTANCE, end, offset
                 )
             pos_arr = np.column_stack([offset, edge])
             region: np.ndarray | None = edge

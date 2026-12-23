@@ -98,6 +98,10 @@ class StateSpace:
         How the transition was built; "dense" once it is a dense matrix.
     max_dense_transition_bytes : int
         Byte limit for dense reads of the structured transition.
+    has_measured_layouts : tuple of bool, length n_environments
+        ``PlaceGrid.has_measured_layout`` of each fitted environment when the
+        transition was built on it. The environments can be refitted since.
+        Empty if saved before that was recorded: then none had it.
     """
 
     state_names: tuple[str, ...]
@@ -114,6 +118,8 @@ class StateSpace:
     transition_operator: "BlockTransitionOperator | None"
     transition_representation: TransitionRepresentation
     max_dense_transition_bytes: int
+    # The class default is also what a state space pickled without it reads.
+    has_measured_layouts: tuple[bool, ...] = ()
 
     def __post_init__(self) -> None:
         """Make the arrays read-only: decoding reads them."""

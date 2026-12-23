@@ -16,6 +16,7 @@ from non_local_detector.environment import (
     make_nD_track_graph_from_environment,
 )
 from non_local_detector.exceptions import ValidationError
+from non_local_detector.likelihoods.sorted_spikes_glm import make_track_graph_basis
 from tests.conftest import FLOAT64_ROUNDING
 
 # A sample's distance to the bin it falls in, against the nearest bin's: near
@@ -159,21 +160,60 @@ def test_arm_ends_stay_on_their_arm_with_rounded_edge_lengths(
     assert distance.max() < 2.5
 
 
-def test_edges_that_overlap_in_the_layout_are_refused():
-    """The second edge is 40 long and stored as 30, so 5 after it the third
-    would start inside it."""
+def test_an_edge_stored_shorter_than_its_gap_does_not_overlap_the_next():
+    """The second edge is 40 long and stored as 30: laid out by that, the third
+    would start 5 after it, inside it."""
     nodes = [(0.0, 0.0), (40.0, 0.0), (80.0, 0.0), (40.0, 40.0)]
     edges = [(0, 1), (1, 2), (1, 3)]
     track_graph = make_track_graph(nodes, edges)
     track_graph.edges[1, 2]["distance"] = 30.0
     env = Environment(
         track_graph=track_graph, edge_order=edges, edge_spacing=5.0, place_bin_size=4.0
+    ).fit_place_grid()
+
+    exact = Environment(
+        track_graph=make_track_graph(nodes, edges),
+        edge_order=edges,
+        edge_spacing=5.0,
+        place_bin_size=4.0,
+    ).fit_place_grid()
+    np.testing.assert_array_equal(env.edges_[0], exact.edges_[0])
+    np.testing.assert_array_equal(env.is_track_interior_, exact.is_track_interior_)
+    np.testing.assert_array_equal(
+        env.decoding_position(np.asarray(nodes)),
+        exact.decoding_position(np.asarray(nodes)),
     )
 
-    with pytest.raises(ValidationError, match="overlap in the 1-D layout"):
-        env.fit_place_grid()
+
+@pytest.mark.parametrize("node_type", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    "edge_spacing", [0.0, [0.0, 1e-8], [0.0, 1.1e-8], 1e-6, 0.01, 0.5, 3.0], ids=str
+)
+def test_wells_stay_on_arms_of_unequal_bins_whatever_the_gap(edge_spacing, node_type):
+    """The third arm's bins are narrower, so from inside a narrow gap its first
+    bin center is nearer than the last one of the arm before."""
+    nodes = np.array([(0, 0), (20, 0), (40, 0), (20, 21)], node_type)
+    edges = [(0, 1), (1, 2), (1, 3)]
+    env = Environment(
+        track_graph=make_track_graph(nodes, edges),
+        edge_order=edges,
+        edge_spacing=edge_spacing,
+        place_bin_size=2.0,
+    ).fit_place_grid()
+
+    centers = env.place_bin_centers_nodes_df_.loc[:, ["x_position", "y_position"]]
+    linear = env.decoding_position(nodes.astype(float))
+    distance = np.linalg.norm(
+        nodes - centers.to_numpy()[env.get_bin_ind(linear)], axis=1
+    )
+    assert distance.max() <= 1.0 + FLOAT64_ROUNDING["atol"]
+    # The spline rate maps read the same arms.
+    np.testing.assert_array_equal(
+        make_track_graph_basis(env).edge_index(linear)[[0, 2, 3]], [0, 1, 2]
+    )
 
 
+@pytest.mark.parametrize("dtype", [float, np.float32])
 @pytest.mark.parametrize("distance", [20.0, 20.01, 19.5])
 @pytest.mark.parametrize(
     "edge_spacing",
@@ -181,16 +221,16 @@ def test_edges_that_overlap_in_the_layout_are_refused():
     ids=str,
 )
 def test_the_gap_bins_are_those_between_bin_edges_that_were_not_merged(
-    edge_spacing, distance
+    edge_spacing, distance, dtype
 ):
-    """A gap too narrow for a bin of its own is none, and with a stored distance
-    short by its gap (19.5 with 0.5) the last bin of an edge ends where the next
-    edge starts. Neither may cost the track a bin."""
+    """A gap too narrow for a bin of its own is none, and a stored distance may
+    be short by the gap after it (19.5 with 0.5). Neither may cost the track a
+    bin, nor put a well on another arm in the grid or the spline rate maps."""
     nodes = [(0.0, 0.0), (20.0, 0.0), (40.0, 0.0), (20.0, 20.0)]
     edges = [(0, 1), (1, 2), (1, 3)]
     track_graph = make_track_graph(nodes, edges)
     for edge in edges:
-        track_graph.edges[edge]["distance"] = distance
+        track_graph.edges[edge]["distance"] = dtype(distance)
     env = Environment(
         track_graph=track_graph,
         edge_order=edges,
@@ -204,6 +244,9 @@ def test_the_gap_bins_are_those_between_bin_edges_that_were_not_merged(
     bins = env.get_bin_ind(env.decoding_position(np.asarray(nodes)))
     distance_to_bin = np.linalg.norm(nodes - centers.to_numpy()[bins], axis=1)
     np.testing.assert_allclose(distance_to_bin, 1.0, **FLOAT64_ROUNDING)
+    basis = make_track_graph_basis(env)
+    edge = basis.edge_index(env.decoding_position(np.asarray(nodes)))
+    np.testing.assert_array_equal(edge[[0, 2, 3]], [0, 1, 2])
 
 
 @pytest.mark.parametrize("edge_spacing", [0.0, 15.0, [0.0, 15.0]])
@@ -416,3 +459,43 @@ def test_graph_distance_bins_wall_positions_like_the_environment():
     distance = get_2D_distance(on_edges, centers, track_graph, env.edges_)
 
     np.testing.assert_array_equal(distance, 0.0)
+
+
+@pytest.mark.parametrize("node_type", [np.float32, np.float64])
+@pytest.mark.parametrize("seed", range(20))
+def test_every_sample_is_binned_on_an_arm_it_lies_on(seed, node_type):
+    """On random trees with inexact stored distances and gaps of every size, in
+    the grid and in the spline rate maps."""
+    rng = np.random.default_rng(seed)
+    nodes = rng.uniform(-100.0, 100.0, (6, 2)).astype(node_type)
+    edges = [(int(rng.integers(0, node)), node) for node in range(1, len(nodes))]
+    edge_order = [edges[i][:: rng.choice([-1, 1])] for i in rng.permutation(5)]
+    track_graph = make_track_graph(nodes, edges)
+    for *_, data in track_graph.edges(data=True):
+        data["distance"] = rng.choice([1.0, 0.9, 1.1]) * data["distance"]
+    env = Environment(
+        track_graph=track_graph,
+        edge_order=edge_order,
+        edge_spacing=rng.choice([0.0, 1e-9, 1e-8, 1.1e-8, 1e-6, 0.3, 15.0], 4),
+        place_bin_size=float(rng.choice([2.0, 7.0])),
+    ).fit_place_grid()
+
+    ends = nodes.astype(float)[np.array(edge_order)]
+    start, vector = ends[:, 0], np.diff(ends, axis=1)[:, 0]
+    between = start + rng.uniform(0.0, 1.0, (20, 1, 1)) * vector
+    points = np.concatenate([ends.reshape(-1, 2), between.reshape(-1, 2)])
+    fraction = np.sum((points[:, None] - start) * vector, axis=-1)
+    fraction = np.clip(fraction / np.sum(vector**2, axis=-1), 0.0, 1.0)
+    distance = np.linalg.norm(
+        points[:, None] - start - fraction[..., None] * vector, axis=-1
+    )
+    linear = env.decoding_position(points)
+    edge_ids = [track_graph.edges[edge]["edge_id"] for edge in edge_order]
+    bin_edge_id = env.place_bin_centers_nodes_df_.edge_id.to_numpy()
+    in_grid = np.array(
+        [edge_ids.index(i) for i in bin_edge_id[env.get_bin_ind(linear)]]
+    )
+    in_basis = make_track_graph_basis(env).edge_index(linear)
+    # The points were made on the edges, to the rounding of these coordinates.
+    for edge in (in_grid, in_basis):
+        assert distance[np.arange(len(points)), edge].max() < 1e-9
