@@ -1,6 +1,7 @@
 """Spike reductions preserve ownership and are bitwise repeatable on every backend."""
 
 import jax
+import jax.export
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -494,3 +495,70 @@ def test_row_add_rejects_mismatched_values_and_ids(reduction_path):
         reductions.deterministic_row_add(
             jnp.zeros((3, 2)), jnp.ones((5, 2)), np.zeros(4, np.int32)
         )
+
+
+def _reduce(name, output, values, ids):
+    """Reduce ``values`` into rows of zeros by the named function."""
+    if name == "deterministic_row_sum":
+        return reductions.deterministic_row_sum(values, ids, output.shape[0])
+    return getattr(reductions, name)(output, values, ids)
+
+
+REDUCTIONS = [
+    "deterministic_row_sum",
+    "deterministic_row_add",
+    "deterministic_row_accumulate",
+]
+
+
+@pytest.mark.parametrize("name", REDUCTIONS)
+def test_traced_reduction_on_the_cpu_ignores_the_default_backend(name, use_backend):
+    """Compiled for the CPU in a process whose default backend is a GPU, a
+    reduction adds in row order, bitwise as in a CPU-only process."""
+    rng = np.random.default_rng(12)
+    values = rng.normal(-13, 7, (500, 4)).astype(np.float32)
+    ids = rng.integers(0, 6, 500)
+    cpu = jax.devices("cpu")[0]
+    use_backend("gpu")
+    with jax.default_device(cpu):
+        output = jnp.zeros((6, 4), jnp.float32)
+        actual = jax.jit(lambda *arrays: _reduce(name, *arrays))(output, values, ids)
+    np.testing.assert_array_equal(actual, ordered_reference(values, ids, 6))
+
+
+@pytest.mark.parametrize(
+    "traced", [("output", "values", "ids"), ("ids",), ("output",), ()]
+)
+@pytest.mark.parametrize("name", REDUCTIONS)
+def test_reduction_compiled_for_a_gpu_has_no_accumulating_scatter(
+    name, traced, use_backend
+):
+    """Compiled for a GPU in a process whose default backend is the CPU, a
+    reduction still avoids scatters that add several values to one element,
+    which a GPU applies in an order that changes from call to call. The arrays
+    that are not ``traced`` arguments are CPU arrays the function captures."""
+    use_backend("cpu")
+    arrays = {
+        "output": jnp.zeros((6, 4), jnp.float32),
+        "values": jnp.ones((500, 4), jnp.float32),
+        "ids": jnp.arange(500, dtype=jnp.int32) % 6,
+    }
+
+    def reduce(arguments):
+        return _reduce(name, **{**arrays, **arguments})
+
+    def scatters(platform):
+        exported = jax.export.export(jax.jit(reduce), platforms=[platform])(
+            {argument: arrays[argument] for argument in traced}
+        )
+        return [
+            line
+            for line in exported.mlir_module().splitlines()
+            if '"stablehlo.scatter"(' in line
+        ]
+
+    # Printed only when true.
+    assert not any("unique_indices = true" in line for line in scatters("cpu"))
+    on_gpu = scatters("cuda")
+    assert on_gpu
+    assert all("unique_indices = true" in line for line in on_gpu)

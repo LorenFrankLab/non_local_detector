@@ -1,7 +1,8 @@
 """Deterministic segment and row sums of per-spike values."""
 
+from collections.abc import Callable
 from functools import partial
-from typing import cast
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -199,16 +200,57 @@ def deterministic_segment_sum(
     return _scatter_add_segment_totals(jnp.zeros(shape, values.dtype), sums, targets)
 
 
-def _reduces_sequentially(values: jax.Array) -> bool:
+def _reduces_sequentially(values: jax.Array) -> bool | None:
     """Whether ``values`` live on CPU, where XLA scatter adds updates in order.
 
-    Traced values carry no device, so the default backend decides; a CPU
-    default with work explicitly placed on an accelerator would therefore use
-    the scatter. The package never places work that way.
+    None inside a program being compiled, whose platform is only known when it
+    is lowered. ``jit`` compiles operations on the arrays it captures too, so
+    concrete ``values`` do not rule that out; a new constant is traced there.
     """
-    if isinstance(values, jax.core.Tracer):
-        return jax.default_backend() == "cpu"
+    if isinstance(values, jax.core.Tracer) or isinstance(
+        jnp.zeros(()), jax.core.Tracer
+    ):
+        return None
     return all(device.platform == "cpu" for device in values.devices())
+
+
+def reduce_by_platform(
+    sequential: Callable[..., jax.Array],
+    ordered: Callable[..., jax.Array],
+    values: jax.Array,
+    *operands: Any,
+) -> jax.Array:
+    """Reduce ``values`` by one function on CPU and by another elsewhere.
+
+    Outside a compiled function, values are reduced for the devices that hold
+    them. Inside one, they are reduced for the platform the program is compiled
+    for, wherever captured arrays live and whatever JAX's default backend is;
+    the compiled program holds only that branch.
+
+    Parameters
+    ----------
+    sequential, ordered : callable
+        ``f(values, *operands)`` for the CPU, and for every other platform.
+        Both must return the same shape and dtype.
+    values : jax.Array, shape (n, ...)
+        Values to reduce.
+    *operands : array-like
+        The functions' other arguments.
+
+    Returns
+    -------
+    reduced : jax.Array
+        The chosen function's result.
+    """
+    on_cpu = _reduces_sequentially(values)
+    if on_cpu is None:
+        return cast(
+            jax.Array,
+            jax.lax.platform_dependent(
+                values, *operands, cpu=sequential, default=ordered
+            ),
+        )
+    return (sequential if on_cpu else ordered)(values, *operands)
 
 
 def deterministic_row_sum(
@@ -251,31 +293,36 @@ def deterministic_row_sum(
     if values.ndim == 0 or values.shape[0] != np.shape(row_ids)[0]:
         msg = "values must contain one row per row id"
         raise ValueError(msg)
-    if _reduces_sequentially(values):
+
+    def scatter(values: jax.Array, row_ids: jax.Array) -> jax.Array:
         return jax.ops.segment_sum(
             values,
             row_ids,
             num_segments=n_rows,
             indices_are_sorted=indices_are_sorted,
         )
-    # Widen before padding so the n_rows sentinel cannot wrap in narrow dtypes.
-    row_ids = jnp.asarray(row_ids).astype(jax.dtypes.canonicalize_dtype(jnp.int64))
-    if not isinstance(values, jax.core.Tracer):
-        padding = padded_repair_count(values.shape[0]) - values.shape[0]
-        if padding:
-            # Trailing n_rows ids are dropped and keep sorted ids sorted.
-            values = jnp.concatenate(
-                [values, jnp.zeros((padding, *values.shape[1:]), values.dtype)]
-            )
-            row_ids = jnp.concatenate(
-                [row_ids, jnp.full(padding, n_rows, dtype=row_ids.dtype)]
-            )
-    return cast(
-        jax.Array,
-        deterministic_segment_sum(
-            values, row_ids, n_rows, indices_are_sorted=indices_are_sorted
-        ),
-    )
+
+    def segmented(values: jax.Array, row_ids: jax.Array) -> jax.Array:
+        # Widen before padding so the n_rows sentinel cannot wrap in narrow dtypes.
+        row_ids = jnp.asarray(row_ids).astype(jax.dtypes.canonicalize_dtype(jnp.int64))
+        if not isinstance(values, jax.core.Tracer):
+            padding = padded_repair_count(values.shape[0]) - values.shape[0]
+            if padding:
+                # Trailing n_rows ids are dropped and keep sorted ids sorted.
+                values = jnp.concatenate(
+                    [values, jnp.zeros((padding, *values.shape[1:]), values.dtype)]
+                )
+                row_ids = jnp.concatenate(
+                    [row_ids, jnp.full(padding, n_rows, dtype=row_ids.dtype)]
+                )
+        return cast(
+            jax.Array,
+            deterministic_segment_sum(
+                values, row_ids, n_rows, indices_are_sorted=indices_are_sorted
+            ),
+        )
+
+    return reduce_by_platform(scatter, segmented, values, row_ids)
 
 
 def deterministic_row_add(
@@ -319,19 +366,39 @@ def deterministic_row_add(
     if values.shape[0] != np.shape(row_ids)[0]:
         msg = "values must contain one row per row id"
         raise ValueError(msg)
-    if not _reduces_sequentially(values):
+
+    def sequential(
+        values: jax.Array,
+        row_ids: jax.Array,
+        output: jax.Array,
+        column_start: int | jax.Array,
+    ) -> jax.Array:
+        tile = jax.ops.segment_sum(
+            values,
+            row_ids,
+            num_segments=output.shape[0],
+            indices_are_sorted=indices_are_sorted,
+        )
+        # dynamic_slice needs one index dtype; x64 makes a literal 0 int64.
+        column_start = jnp.asarray(column_start)
+        start = (jnp.zeros((), column_start.dtype), column_start)
+        current = jax.lax.dynamic_slice(output, start, tile.shape)
+        return jax.lax.dynamic_update_slice(output, current + tile, start)
+
+    def ordered(
+        values: jax.Array,
+        row_ids: jax.Array,
+        output: jax.Array,
+        column_start: int | jax.Array,
+    ) -> jax.Array:
         sums, targets = _segment_totals(
             values, row_ids, output.shape[0], indices_are_sorted=indices_are_sorted
         )
         return _scatter_add_segment_totals(output, sums, targets, column_start)
-    tile = deterministic_row_sum(
-        values, row_ids, output.shape[0], indices_are_sorted=indices_are_sorted
+
+    return reduce_by_platform(
+        sequential, ordered, values, row_ids, output, column_start
     )
-    # dynamic_slice needs one index dtype; x64 makes a literal 0 int64.
-    column_start = jnp.asarray(column_start)
-    start = (jnp.zeros((), column_start.dtype), column_start)
-    current = jax.lax.dynamic_slice(output, start, tile.shape)
-    return jax.lax.dynamic_update_slice(output, current + tile, start)
 
 
 def deterministic_row_accumulate(
@@ -347,7 +414,7 @@ def deterministic_row_accumulate(
     only for the rows of each block. On CPU, where XLA scatter applies
     updates in order, each spike is added in place, one after another.
     Elsewhere the block's row totals are formed by a segmented scan and
-    added once each (see ``deterministic_row_add``).
+    added once each (see ``_scatter_add_segment_totals``).
 
     Parameters
     ----------
@@ -365,17 +432,20 @@ def deterministic_row_accumulate(
     output : jax.Array, same shape as ``output``
     """
     values = values.astype(output.dtype)
-    if _reduces_sequentially(values):
+    if output.size == 0 or values.size == 0:
+        return output
+
+    def sequential(
+        values: jax.Array, row_ids: jax.Array, output: jax.Array
+    ) -> jax.Array:
         return output.at[row_ids].add(
             values, mode="drop", indices_are_sorted=indices_are_sorted
         )
-    if output.ndim == 1:
-        return deterministic_row_add(
-            output[:, None],
-            values[:, None],
-            row_ids,
-            indices_are_sorted=indices_are_sorted,
-        )[:, 0]
-    return deterministic_row_add(
-        output, values, row_ids, indices_are_sorted=indices_are_sorted
-    )
+
+    def ordered(values: jax.Array, row_ids: jax.Array, output: jax.Array) -> jax.Array:
+        sums, targets = _segment_totals(
+            values, row_ids, output.shape[0], indices_are_sorted=indices_are_sorted
+        )
+        return _scatter_add_segment_totals(output, sums, targets)
+
+    return reduce_by_platform(sequential, ordered, values, row_ids, output)

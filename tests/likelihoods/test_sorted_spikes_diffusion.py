@@ -9,6 +9,7 @@ wall-less field, weighted-fit parity and the Poisson likelihood values.
 
 import warnings
 
+import jax
 import networkx as nx
 import numpy as np
 import pytest
@@ -53,6 +54,7 @@ from tests.likelihoods._sorted_spikes_helpers import (
     simulate_place_data,
     simulate_sparse_uniform_tracking,
 )
+from tests.likelihoods.conftest import REGROUPED_FLOAT32
 
 # The float32 rate floor against the float64 constant RATE_EPS_HZ: 4e-9
 # relative measured.
@@ -1210,6 +1212,86 @@ def test_local_count_blocks_match_unblocked(three_neuron_fit, rows, monkeypatch)
     assert max(block_rows, default=0) <= 128
     if stop - start > 128:
         assert len(block_rows) > 1
+
+
+@pytest.mark.parametrize("rows", [None, slice(37, 901)])
+def test_local_rows_do_not_depend_on_count_block_size(
+    three_neuron_fit, rows, monkeypatch
+):
+    """On a GPU, a local row's log likelihood is bitwise the same whatever
+    count block holds it.
+
+    Summing each row's neuron terms with a plain array reduction let XLA's GPU
+    autotuner choose, per block shape, between kernels that add in different
+    orders, so some block sizes differed from the unblocked rows. The choice
+    varies between processes: on an A100 most, but not all, fresh processes
+    showed it. The CPU keeps the plain reduction and passes either way at this
+    size. It is not independent of the block in general: on JAX 0.12.1, 2,000
+    rows of three neurons differ between block sizes by float32 rounding.
+    """
+    import non_local_detector.likelihoods.common.poisson as poisson
+
+    predict, encoding, time, position, spike_times = three_neuron_fit
+    arguments = {
+        **encoding,
+        "is_local": True,
+        "time_edges": time[:1001],
+        "row_slice": rows,
+    }
+    unblocked = predict(time, position, spike_times, **arguments)
+    for block_rows in range(64, 513, 64):
+        # Three neurons of int64 counts per row.
+        monkeypatch.setattr(poisson, "COUNT_BLOCK_BYTES", block_rows * 3 * 8)
+        blocked = predict(time, position, spike_times, **arguments)
+        np.testing.assert_array_equal(
+            blocked, unblocked, err_msg=f"{block_rows}-row blocks"
+        )
+
+
+@pytest.mark.parametrize("wrap", ["eval_shape", "jit"])
+def test_local_prediction_can_be_traced(three_neuron_fit, wrap, reduction_path):
+    """The Local likelihood can be shape-evaluated and compiled as part of a
+    caller's traced function, where its arrays have no device to ask for."""
+    predict, encoding, time, position, spike_times = three_neuron_fit
+
+    def local():
+        return predict(
+            time,
+            position,
+            spike_times,
+            is_local=True,
+            time_edges=time[:201],
+            **encoding,
+        )
+
+    eager = local()
+    if wrap == "eval_shape":
+        traced = jax.eval_shape(local)
+        assert (traced.shape, traced.dtype) == (eager.shape, eager.dtype)
+    else:
+        np.testing.assert_allclose(jax.jit(local)(), eager, **REGROUPED_FLOAT32)
+
+
+@pytest.mark.parametrize("disable_jit", [False, True])
+@pytest.mark.parametrize("algorithm", ["sorted_spikes_diffusion", "sorted_spikes_mrf"])
+def test_local_likelihood_of_no_neurons_is_zero(
+    env_2d, algorithm, disable_jit, reduction_path
+):
+    """An empty population has a Local log likelihood of zero in every bin, also
+    with JIT disabled, where a scan over no neurons raises."""
+    predict, encoding, time, position, spike_times = _fit_population(
+        env_2d, algorithm, n_neurons=0
+    )
+    with jax.disable_jit(disable_jit):
+        local = predict(
+            time,
+            position,
+            spike_times,
+            is_local=True,
+            time_edges=time[:101],
+            **encoding,
+        )
+    np.testing.assert_array_equal(local, np.zeros((100, 1)))
 
 
 @pytest.mark.parametrize("local_interpolation", ["linear", "nearest"])

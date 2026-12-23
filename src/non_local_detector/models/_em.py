@@ -810,8 +810,9 @@ class _EMMixin:
         dense constructor builds it) fits ``max_dense_transition_bytes``, and
         dense EM's arrays fit in half the device memory, or half the available
         host memory on CPU (see ``_dense_em_memory``; unchecked when unknown).
-        The dense matrix comes from the fitted operator, which matches the
-        dense constructor. When memory alone rules dense EM out, it warns:
+        The dense matrix comes from the fitted operator (``to_dense``), which
+        matches the dense constructor to float64 rounding.
+        When memory alone rules dense EM out, it warns:
         structured EM filters in chunks and evaluates the likelihood again in
         every E-step when the encoding model is re-estimated, or for rows that
         fit neither its device nor its host budget. Evaluating the likelihood
