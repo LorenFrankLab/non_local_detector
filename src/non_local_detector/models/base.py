@@ -41,7 +41,10 @@ from sklearn.base import BaseEstimator  # type: ignore[import-untyped]
 
 from non_local_detector._transition_estimation import _row_smoothness
 from non_local_detector._warnings import user_stacklevel, warn_ignored_argument
-from non_local_detector.continuous_state_transitions import TransitionContext
+from non_local_detector.continuous_state_transitions import (
+    TransitionContext,
+    _declared_destination,
+)
 from non_local_detector.core import (
     _OPTIONAL_POSTERIORS,
     chunked_filter_smoother,
@@ -2740,6 +2743,50 @@ class _DetectorBase(
             encoding_model[likelihood_name] = fit_group(environment, group_weights)
         return encoding_model
 
+    def _refuse_transitions_from_fit_data(self, environment: Environment) -> None:
+        """Raise if a transition within ``environment`` was built from fit data.
+
+        For an encoding refit that would count samples in other bins than the
+        transition did. An unregistered transition type may read the fit data
+        too (``register_type``), so it counts as one that does.
+
+        Raises
+        ------
+        ValidationError
+            Naming the transition.
+        """
+        from non_local_detector.model_format._registry import spec_for_object
+
+        n_bins = self.state_space_.bin_sizes
+        for source, row in enumerate(self.state_space_.continuous_transition_types):
+            for target, transition in enumerate(row):
+                if 1 in (n_bins[source], n_bins[target]):
+                    continue  # built from the one-bin rule, not the transition
+                spec = spec_for_object(transition)
+                if spec is not None and not spec.block_needs_fit_data:
+                    continue
+                if environment.environment_name not in (
+                    transition.environment_name or environment.environment_name,
+                    _declared_destination(transition),
+                ):
+                    continue
+                msg = (
+                    f"The {type(transition).__name__} transition in environment "
+                    f"{environment.environment_name!r} was built by a version "
+                    "that counted samples at the end of an arm on the next arm, "
+                    "where edge_spacing leaves no gap between arms that do not "
+                    "meet there"
+                )
+                raise ValidationError(
+                    msg,
+                    expected="transitions that count samples as the refitted "
+                    "encoding models would",
+                    got="transitions from the saved model",
+                    hint="Refit the whole detector with fit(); refitting its "
+                    "encoding models alone would leave these transitions as they "
+                    "were.",
+                )
+
     @contextmanager
     def _refitting_encoding(self) -> Iterator[None]:
         """Prepare the fitted environments for a refit of every encoding model.
@@ -2747,9 +2794,17 @@ class _DetectorBase(
         Holds the whole update, up to the new models being assigned: if any of
         it fails, the environments go back to the grids that the kept encoding
         models were fitted on (``Environment._refitting_every_model``).
+
+        Raises
+        ------
+        ValidationError
+            If samples would be counted in other bins than for the detector's
+            state space, or for a transition built from the fit data.
         """
         with ExitStack() as refits:
             for environment in self.environments_:
+                if environment._counts_samples_as_saved():
+                    self._refuse_transitions_from_fit_data(environment)
                 refits.enter_context(environment._refitting_every_model())
             yield
 
