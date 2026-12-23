@@ -65,6 +65,7 @@ Y_TRACK_LAYOUTS = {
     "well before well": [(0, 1), (1, 2), (3, 1)],
     "junction before well": [(1, 0), (2, 1), (3, 1)],
     "every pair of ends apart": [(1, 0), (1, 2), (1, 3)],
+    "not in the graph's order": [(3, 1), (1, 0), (2, 1)],
 }
 
 
@@ -113,8 +114,8 @@ def test_samples_at_the_ends_of_an_arm_stay_on_that_arm(
 def test_the_wells_of_a_nearly_vertical_arm_are_binned_apart(x, tilt, edge_spacing):
     """The grid's boundary between two arms is their shared linear position,
     also where an arm leans too little to count as sloped. Bins drawn straight
-    down such an arm put the boundary up to ``tilt**2 / 100`` past it, which
-    binned both wells on one arm or added a bin of that width."""
+    down such an arm put the boundary ``tilt**2 / 50`` (50 is its length) past
+    it, which binned both wells on one arm or added a bin of that width."""
     nodes = [(x - 50.0, 50.0), (x, 50.0), (x, 100.0), (x + tilt, 0.0)]
     edges = [(0, 1), (1, 2), (3, 1)]
     env = Environment(
@@ -134,10 +135,16 @@ def test_the_wells_of_a_nearly_vertical_arm_are_binned_apart(x, tilt, edge_spaci
     ("edge_order", "edge_spacing"),
     [
         ([(0, 1), (1, 2), (1, 3)], 15.0),
+        ([(0, 1), (1, 2), (3, 1)], 15.0),
         ([(0, 1), (1, 2), (1, 3)], [0.0, 15.0]),
         ([(0, 1), (1, 2)], 0.0),
     ],
-    ids=["gaps", "gap where the edges do not meet", "edges that meet"],
+    ids=[
+        "gaps",
+        "gap before a well",
+        "gap where the edges do not meet",
+        "edges that meet",
+    ],
 )
 def test_decoding_position_is_the_linearized_position_unless_arms_touch(
     edge_order, edge_spacing
@@ -154,6 +161,35 @@ def test_decoding_position_is_the_linearized_position_unless_arms_touch(
         get_linearized_position(
             points, env.track_graph, edge_order=edge_order, edge_spacing=edge_spacing
         ).linear_position,
+    )
+
+
+def test_arm_ends_are_kept_apart_whatever_the_edge_ids():
+    """Each sample is matched to its edge by the graph's own ``edge_id``."""
+    edge_order = [(0, 1), (1, 2), (1, 3)]
+    points = np.asarray([*Y_TRACK_NODES, (71.5, 31.5), (71.5, -31.5)])
+    linear_position = []
+    for edge_ids in [(0, 1, 2), (2, 0, 1)]:
+        track_graph = make_track_graph(Y_TRACK_NODES, edge_order)
+        for edge, edge_id in zip(edge_order, edge_ids, strict=True):
+            track_graph.edges[edge]["edge_id"] = edge_id
+        env = Environment(
+            track_graph=track_graph,
+            edge_order=edge_order,
+            edge_spacing=0.0,
+            place_bin_size=4.0,
+        ).fit_place_grid()
+        linear_position.append(env.decoding_position(points))
+    np.testing.assert_array_equal(*linear_position)
+
+
+def test_a_missing_position_stays_missing_where_arms_touch():
+    """The linearization gives missing positions the first edge, here one whose
+    end touches another arm."""
+    env = _y_track([(1, 0), (1, 2), (1, 3)], 0.0)
+    points = np.array([[np.nan, np.nan], Y_TRACK_NODES[2], [np.nan, 1.0]])
+    np.testing.assert_array_equal(
+        np.isnan(env.decoding_position(points)[:, 0]), [True, False, True]
     )
 
 

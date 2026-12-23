@@ -197,6 +197,61 @@ def test_two_dimensional_fit_on_graph_equals_linear_fit(
     assert np.ptp(fitted) > 0.5 * fitted.mean()
 
 
+def _fits_without_and_with_a_gap(algorithm, nodes, edge_order):
+    """Interior place fields and Local log likelihood of one cell, for a layout
+    without gaps and one with 15 cm gaps.
+
+    Node 1 is the junction of three arms. The animal waits just past the wells,
+    where its samples project onto the very ends of the arms, and the cell
+    fires at well 2.
+    """
+    nodes = np.asarray(nodes, dtype=float)
+    graph = nx.Graph()
+    for node, place in enumerate(nodes):
+        graph.add_node(node, pos=tuple(place))
+    for edge_id, (a, b) in enumerate(edge_order):
+        length = float(np.linalg.norm(nodes[a] - nodes[b]))
+        graph.add_edge(a, b, distance=length, edge_id=edge_id)
+
+    rng = np.random.default_rng(0)
+    junction, arms = nodes[1], nodes[[0, 2, 3]] - nodes[1]
+    lengths = np.linalg.norm(arms, axis=1, keepdims=True)
+    wait_0, wait_2, wait_3 = junction + arms * (1.0 + 1.5 / lengths)
+    stops = [wait_0, junction, wait_2, wait_2, junction, wait_3, wait_3, junction]
+    lap = np.concatenate([np.linspace(a, b, 300) for a, b in pairwise(stops)])
+    position = np.tile(lap, (6, 1)) + rng.normal(0.0, 0.4, (6 * len(lap), 2))
+    time = np.arange(len(position)) * 0.01
+    distance_to_well = np.linalg.norm(position - nodes[2], axis=1)
+    rate = 25.0 * np.exp(-0.5 * (distance_to_well / 8.0) ** 2)
+    spikes = time[rng.random(time.size) < rate * 0.01]
+
+    likelihood = _SORTED_SPIKES_ALGORITHMS[algorithm]
+    results = []
+    for edge_spacing in (0.0, 15.0):
+        environment = Environment(
+            place_bin_size=2.0,
+            track_graph=graph,
+            edge_order=edge_order,
+            edge_spacing=edge_spacing,
+        ).fit_place_grid()
+        encoding = likelihood.fit(
+            time, position, [spikes], environment, disable_progress_bar=True
+        )
+        local = likelihood.predict(
+            position_time=time,
+            position=position,
+            spike_times=[spikes],
+            time_edges=np.arange(0.0, 20.0, 0.02),
+            is_local=True,
+            **{**encoding, "disable_progress_bar": True},
+        )
+        is_interior = environment.is_track_interior_flat_
+        results.append(
+            (np.asarray(encoding["place_fields"])[0, is_interior], np.asarray(local))
+        )
+    return results
+
+
 @pytest.mark.parametrize(
     "edge_order",
     [[(0, 1), (1, 2), (1, 3)], [(0, 1), (1, 2), (3, 1)]],
@@ -207,84 +262,25 @@ def test_two_dimensional_fit_on_graph_equals_linear_fit(
 )
 def test_place_fields_do_not_need_a_gap_between_arms(algorithm, edge_order):
     """These fits smooth along the track, so a gap between arms that are only
-    neighbors in the 1-D layout does not change their place fields. The animal
-    waits just past the wells of a Y track, where its samples project onto the
-    very ends of the arms, and one cell fires at well 2."""
-    nodes = np.array([(0.0, 0.0), (40.0, 0.0), (70.0, 30.0), (70.0, -30.0)])
-    graph = nx.Graph()
-    for node, place in enumerate(nodes):
-        graph.add_node(node, pos=tuple(place))
-    for edge_id, (a, b) in enumerate(edge_order):
-        length = float(np.linalg.norm(nodes[a] - nodes[b]))
-        graph.add_edge(a, b, distance=length, edge_id=edge_id)
-
-    rng = np.random.default_rng(0)
-    junction, wait_2, wait_3 = nodes[1], nodes[2] + 1.5, nodes[3] + [1.5, -1.5]
-    stops = [nodes[0], junction, wait_2, wait_2, junction, wait_3, wait_3, junction]
-    lap = np.concatenate([np.linspace(a, b, 300) for a, b in pairwise(stops)])
-    position = np.tile(lap, (6, 1)) + rng.normal(0.0, 0.4, (6 * len(lap), 2))
-    time = np.arange(len(position)) * 0.01
-    distance_to_well = np.linalg.norm(position - nodes[2], axis=1)
-    rate = 25.0 * np.exp(-0.5 * (distance_to_well / 8.0) ** 2)
-    spikes = time[rng.random(time.size) < rate * 0.01]
-
-    place_fields = {}
-    for edge_spacing in (0.0, 15.0):
-        environment = Environment(
-            place_bin_size=2.0,
-            track_graph=graph,
-            edge_order=edge_order,
-            edge_spacing=edge_spacing,
-        ).fit_place_grid()
-        encoding = _SORTED_SPIKES_ALGORITHMS[algorithm].fit(
-            time, position, [spikes], environment, disable_progress_bar=True
-        )
-        place_fields[edge_spacing] = np.asarray(encoding["place_fields"])[
-            0, environment.is_track_interior_flat_
-        ]
-
-    assert place_fields[15.0].max() > 15.0
+    neighbors in the 1-D layout does not change their place fields, nor the
+    rate a Local likelihood reads at the end of an arm."""
+    nodes = [(0.0, 0.0), (40.0, 0.0), (70.0, 30.0), (70.0, -30.0)]
+    (field, local), (gap_field, gap_local) = _fits_without_and_with_a_gap(
+        algorithm, nodes, edge_order
+    )
+    assert gap_field.max() > 15.0
     # The MRF chooses its smoothing by an optimization, which stops a little
-    # differently for every gap: fields differ by about 0.01 of 25 Hz.
-    np.testing.assert_allclose(place_fields[0.0], place_fields[15.0], atol=0.05)
+    # differently for every gap: fields differ by up to about 0.01 Hz.
+    np.testing.assert_allclose(field, gap_field, atol=0.05)
+    np.testing.assert_allclose(local, gap_local, atol=0.05)
 
 
 def test_glm_place_fields_do_not_need_a_gap_where_arms_end_on_a_fitting_cell():
-    """On a T track the arm length is a whole number of the GLM's fitting cells,
-    so a sample kept just short of the arm's end, to be binned on that arm, must
-    still fall in the cell that starts at the end."""
-    nodes = np.array([(0.0, 0.0), (50.0, 0.0), (100.0, 0.0), (50.0, 50.0)])
-    edge_order = [(0, 1), (1, 2), (1, 3)]
-    graph = nx.Graph()
-    for node, place in enumerate(nodes):
-        graph.add_node(node, pos=tuple(place))
-    for edge_id, (a, b) in enumerate(edge_order):
-        graph.add_edge(a, b, distance=50.0, edge_id=edge_id)
-
-    rng = np.random.default_rng(0)
-    left, right, top = nodes[0] - [1.5, 0.0], nodes[2] + [1.5, 0.0], nodes[3] + [0, 1.5]
-    stops = [left, nodes[1], right, right, nodes[1], top, top, nodes[1], left]
-    lap = np.concatenate([np.linspace(a, b, 300) for a, b in pairwise(stops)])
-    position = np.tile(lap, (6, 1)) + rng.normal(0.0, 0.4, (6 * len(lap), 2))
-    time = np.arange(len(position)) * 0.01
-    distance_to_well = np.linalg.norm(position - nodes[2], axis=1)
-    rate = 25.0 * np.exp(-0.5 * (distance_to_well / 8.0) ** 2)
-    spikes = time[rng.random(time.size) < rate * 0.01]
-
-    touching, apart = (
-        np.asarray(
-            _SORTED_SPIKES_ALGORITHMS["sorted_spikes_glm"].fit(
-                time, position, [spikes], environment, disable_progress_bar=True
-            )["place_fields"]
-        )[0, environment.is_track_interior_flat_]
-        for environment in (
-            Environment(
-                place_bin_size=2.0,
-                track_graph=graph,
-                edge_order=edge_order,
-                edge_spacing=edge_spacing,
-            ).fit_place_grid()
-            for edge_spacing in (0.0, 15.0)
-        )
+    """On this T track the arm length is a whole number of the GLM's fitting
+    cells, so a sample kept just short of the arm's end, to be binned on that
+    arm, must still fall in the cell that starts at the end."""
+    nodes = [(0.0, 0.0), (50.0, 0.0), (100.0, 0.0), (50.0, 50.0)]
+    (field, _), (gap_field, _) = _fits_without_and_with_a_gap(
+        "sorted_spikes_glm", nodes, [(0, 1), (1, 2), (1, 3)]
     )
-    np.testing.assert_allclose(touching, apart, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(field, gap_field, **FLOAT32_ROUNDING)
