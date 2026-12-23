@@ -15,6 +15,7 @@ from typing import (
     Any,
     Literal,
     NamedTuple,
+    NoReturn,
     Protocol,
     TypeAlias,
     cast,
@@ -426,7 +427,7 @@ def _report_degenerate_and_nan_timesteps(
     n_nan: int,
     n_total: int,
     *,
-    marginal_log_likelihood: float | None = None,
+    n_skipped: int = 0,
     context: Literal["filter", "viterbi"] = "filter",
 ) -> None:
     """Log degenerate time steps and raise on NaN ones, on the host.
@@ -447,15 +448,13 @@ def _report_degenerate_and_nan_timesteps(
     n_degenerate, n_nan, n_total : int
         Counts of all-``-inf`` steps, NaN steps (any state ``NaN`` or
         ``+inf``), and total steps.
-    marginal_log_likelihood : float, optional
-        The marginal log-likelihood, for filtering paths only. When it is
-        ``-inf`` yet no step was all-``-inf`` (``n_degenerate == 0``), a zero
-        Bayes normalizer arose from a prediction/likelihood *support mismatch*
-        or underflow (finite log-likelihoods, but the predicted state
-        distribution placed ~no mass on the supported states). ``_condition_on``
-        marks such steps ``-inf`` in the marginal but they are not all-``-inf``,
-        so this is the only place they are surfaced. Viterbi has no marginal and
-        passes ``None``.
+    n_skipped : int, optional
+        For filtering paths only: steps with a zero Bayes normalizer that are
+        not all-``-inf`` (:func:`_count_skipped_steps`), from a
+        prediction/likelihood *support mismatch* or underflow (finite
+        log-likelihoods, but the predicted state distribution placed ~no mass
+        on the supported states). ``_condition_on`` marks such steps ``-inf``
+        in the marginal, and this is the only place they are surfaced.
     context : {"filter", "viterbi"}, optional
         Names the algorithm in the messages. Viterbi passes
         ``n_degenerate=0``: its scan counts and reports the rows it treats as
@@ -489,20 +488,59 @@ def _report_degenerate_and_nan_timesteps(
             "non-converged or degenerate encoding model, or a custom algorithm), "
             "not impossible data. Check the log-likelihood inputs.",
         )
-    if (
-        marginal_log_likelihood is not None
-        and n_degenerate == 0
-        and np.isneginf(marginal_log_likelihood)
-    ):
+    if n_skipped > 0:
         logger.warning(
-            "HMM %s produced a -inf marginal log-likelihood with no all-(-inf) "
-            "time step: a zero Bayes normalizer arose from a prediction/likelihood "
-            "support mismatch or underflow (finite log-likelihoods, but the "
-            "predicted state distribution placed ~no mass on the supported "
-            "states). The affected step(s) are marked -inf in the marginal "
-            "likelihood.",
+            "HMM %s ignored the log-likelihoods of %d/%d time step(s) that have "
+            "finite values: a zero Bayes normalizer arose from a "
+            "prediction/likelihood support mismatch or underflow (the predicted "
+            "state distribution placed ~no mass on the supported states). The "
+            "posterior at those steps fell back to the predicted distribution, "
+            "and they are marked -inf in the marginal likelihood.",
             label,
+            n_skipped,
+            n_total,
         )
+
+
+def _count_skipped_steps(increments: ConcreteArray, n_degenerate: int) -> int:
+    """Count the steps whose evidence was ignored although some state allows it.
+
+    Parameters
+    ----------
+    increments : array-like, shape (n_time,)
+        Per-row log normalizers; ``-inf`` where the normalizer was zero, as at
+        every all-``-inf`` row.
+    n_degenerate : int
+        How many of the rows are all-``-inf``.
+    """
+    return int(np.isneginf(np.asarray(increments)).sum()) - n_degenerate
+
+
+def _raise_lost_prediction(time_bin: int) -> NoReturn:
+    """Raise for the first time bin whose predicted distribution is all zeros.
+
+    Every later prediction is then zero too, and the smoother would carry the
+    zeros back to the first time bin.
+
+    Parameters
+    ----------
+    time_bin : int
+        Recording row index of that prediction.
+    """
+    msg = (
+        f"HMM filtering lost all probability at time bin {time_bin}: no state "
+        f"bin that is possible at time bin {time_bin - 1} has a transition out "
+        "of it"
+    )
+    raise DataError(
+        msg,
+        expected="a transition out of at least one state bin the data allow",
+        got=f"a predicted distribution of zeros at time bin {time_bin}",
+        hint="The continuous transition matrix has all-zero rows, such as an "
+        "EmpiricalMovement bin the animal was never seen to leave. Fit it on "
+        "data that leave those bins, or use a transition without all-zero rows "
+        "(e.g. RandomWalk).",
+    )
 
 
 def _is_traced(*values: object) -> bool:
@@ -516,19 +554,17 @@ def _is_traced(*values: object) -> bool:
 
 def _report_degenerate_timesteps(
     log_likelihoods: ConcreteArray,
-    *,
-    marginal_log_likelihood: ConcreteArray | None = None,
+    increments: ConcreteArray,
 ) -> None:
-    """Log all-``-inf`` filter time steps and raise on a NaN or ``+inf`` one.
+    """Log the filter steps without evidence and raise on a NaN or ``+inf`` one.
 
     Parameters
     ----------
     log_likelihoods : array-like
         Log-likelihood array. The last axis is the state axis.
-    marginal_log_likelihood : array-like, optional
-        Marginal log-likelihood; forwarded to
-        ``_report_degenerate_and_nan_timesteps`` to surface support-mismatch /
-        underflow steps.
+    increments : array-like, shape (n_time,)
+        The filter's per-row log normalizers, which show the support-mismatch
+        and underflow steps.
 
     Raises
     ------
@@ -537,25 +573,23 @@ def _report_degenerate_timesteps(
 
     Notes
     -----
-    Skipped when ``log_likelihoods`` is a JAX tracer (i.e. the wrappers are
-    being run inside ``jit``/``vmap``/``scan``). The diagnostics need concrete
+    Skipped when either argument is a JAX tracer (i.e. the wrappers are being
+    run inside ``jit``/``vmap``/``grad``). The diagnostics need concrete
     values (``int(jnp.sum(...))``) and warnings cannot be emitted during
     tracing, so skipping keeps the public wrappers JAX-transformable; the pure
     computation still runs.
     """
     ll_array = jnp.asarray(log_likelihoods)
-    if _is_traced(ll_array):
+    if _is_traced(ll_array, increments):
         return
     n_total = int(np.prod(ll_array.shape[:-1])) if ll_array.ndim > 1 else 1
     degenerate_mask, nan_mask = _degenerate_and_nan_masks(ll_array)
-    marginal = (
-        None if marginal_log_likelihood is None else float(marginal_log_likelihood)
-    )
+    n_degenerate = int(degenerate_mask.sum())
     _report_degenerate_and_nan_timesteps(
-        int(degenerate_mask.sum()),
+        n_degenerate,
         int(nan_mask.sum()),
         n_total,
-        marginal_log_likelihood=marginal,
+        n_skipped=_count_skipped_steps(increments, n_degenerate),
     )
 
 
@@ -2177,9 +2211,7 @@ def filter(
     ``_condition_on`` also falls back (and marks the step ``-inf`` in the
     marginal) when the Bayes normalizer is zero for a *finite*-likelihood step —
     a prediction/likelihood support mismatch or an underflow. Such a step is not
-    all-``-inf``, so it is surfaced separately: when the returned marginal
-    log-likelihood is ``-inf`` but no step was all-``-inf``, an additional
-    ``logger.warning`` is emitted.
+    all-``-inf``, so a separate ``logger.warning`` counts them.
     """
     if not _is_traced(initial_distribution, transition_matrix, log_likelihoods):
         _check_hmm_arrays(
@@ -2189,13 +2221,10 @@ def filter(
             log_likelihoods=log_likelihoods,
             initial_mass_loss=True,
         )
-    (marginal, predicted_probs_next), (filtered, predicted, _) = _filter_jit(
+    (marginal, predicted_probs_next), (filtered, predicted, increments) = _filter_jit(
         initial_distribution, transition_matrix, log_likelihoods
     )
-    # Forwarding the marginal surfaces support-mismatch / underflow steps (a
-    # -inf marginal with no all-(-inf) step) that the per-step degeneracy
-    # check alone cannot see.
-    _report_degenerate_timesteps(log_likelihoods, marginal_log_likelihood=marginal)
+    _report_degenerate_timesteps(log_likelihoods, increments)
     return (marginal, predicted_probs_next), (filtered, predicted)
 
 
@@ -2766,7 +2795,7 @@ def _operator_adjoint_terms(
     weight: jax.Array | None,
     *,
     pairs: bool,
-) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+) -> tuple[jax.Array, jax.Array, jax.Array, tuple[jax.Array, ...] | None]:
     """Both sides of ``left @ T @ right`` and, optionally, its state-pair terms.
 
     Parameters
@@ -2778,7 +2807,8 @@ def _operator_adjoint_terms(
     weight : jax.Array, shape (n_states, n_states), or None
         Per-row discrete weight, None for a stationary operator.
     pairs : bool
-        Also return ``operator.pair_products(left, right, weight)``.
+        Also return ``operator.pair_products(left, right, weight)`` and
+        ``operator.backward_and_pairs(right, left, weight)``.
 
     Returns
     -------
@@ -2786,21 +2816,26 @@ def _operator_adjoint_terms(
         ``left @ backward(right)``.
     through_forward : jax.Array, shape ()
         ``forward(left) @ right``.
-    pair_terms : jax.Array, shape (n_states, n_states), or None
+    backward : jax.Array, shape (n_state_bins,)
+        ``backward(right)``.
+    pair_terms : tuple of jax.Array, or None
+        The pair products, shape (n_states, n_states), then the two outputs of
+        ``backward_and_pairs``.
     """
     precision = jax.lax.Precision.HIGHEST
-    through_backward = jnp.dot(
-        left, operator.backward(right, weight), precision=precision
-    )
+    backward = operator.backward(right, weight)
+    through_backward = jnp.dot(left, backward, precision=precision)
     through_forward = jnp.dot(
         operator.forward(left, weight), right, precision=precision
     )
-    pair_terms = (
-        cast(TransitionOperator, operator).pair_products(left, right, weight)
-        if pairs
-        else None
-    )
-    return through_backward, through_forward, pair_terms
+    pair_terms = None
+    if pairs:
+        paired = cast(TransitionOperator, operator)
+        pair_terms = (
+            paired.pair_products(left, right, weight),
+            *paired.backward_and_pairs(right, left, weight),
+        )
+    return through_backward, through_forward, backward, pair_terms
 
 
 def _check_operator_rows(
@@ -2831,7 +2866,10 @@ def _check_operator_rows(
     agree, and so must the sum of ``pair_products(u, v)`` with
     ``pair_states``, to a relative ``PROBABILITY_SUM_TOLERANCE``. With
     nonnegative terms there is no cancellation, so float32 rounding stays
-    far below it (about 1e-6 for 2,000 dense bins).
+    far below it (about 1e-6 for 2,000 dense bins). With ``pair_states``,
+    ``backward_and_pairs``, the only product the smoother takes its
+    statistics from, must also return what ``backward`` and
+    ``pair_products`` do, to that tolerance of each one's largest entry.
 
     Parameters
     ----------
@@ -2856,9 +2894,10 @@ def _check_operator_rows(
         or ``ValueError``, or the row sums do not have one entry per state
         bin, are not finite, are negative, or exceed 1 (per target state
         with weights) beyond ``PROBABILITY_SUM_TOLERANCE``; or if
-        ``forward``, ``backward`` and ``pair_products`` disagree on the
-        probes, ``pair_products`` has another shape, or applying them to the
-        probes raises ``TypeError`` or ``ValueError``.
+        ``forward``, ``backward``, ``pair_products`` and
+        ``backward_and_pairs`` disagree on the probes, ``pair_products`` has
+        another shape, or applying them to the probes raises ``TypeError`` or
+        ``ValueError``.
     """
     name = "transition_operator"
     weight = (
@@ -2945,7 +2984,7 @@ def _check_operator_adjoint(
         weight /= weight.sum(axis=1, keepdims=True)
     pairs = pair_states is not None
     try:
-        through_backward, through_forward, pair_terms = jax.device_get(
+        through_backward, through_forward, backward, pair_terms = jax.device_get(
             _operator_adjoint_terms(operator, left, right, weight, pairs=pairs)
         )
     except (TypeError, ValueError) as error:
@@ -2957,23 +2996,28 @@ def _check_operator_adjoint(
             + ("" if weight is None else f" with a ({n_states}, {n_states}) weight"),
             got=f"{type(error).__name__}: {error}",
             hint="forward must act on the same state bins as backward; "
-            "transition statistics also need pair_products, with the discrete "
-            "state of each bin.",
+            "transition statistics also need pair_products and "
+            "backward_and_pairs, with the discrete state of each bin.",
         ) from error
-    if pairs and np.shape(pair_terms) != (pair_states, pair_states):
+    pair_products, fused_backward, fused_pairs = cast(
+        "tuple[Any, Any, Any]", pair_terms or (None, None, None)
+    )
+    if pairs and np.shape(pair_products) != (pair_states, pair_states):
         msg = "transition_operator.pair_products has the wrong shape"
         raise ValidationError(
             msg,
             expected=f"shape ({pair_states}, {pair_states}), one term per "
             "pair of discrete states",
-            got=f"shape {np.shape(pair_terms)}",
+            got=f"shape {np.shape(pair_products)}",
             hint="The operator's discrete states must be those of state_ind "
             "and discrete_transition_matrix.",
         )
     reference = float(through_backward)
     sides = {"forward(u) @ v": float(through_forward)}
     if pairs:
-        sides["pair_products(u, v).sum()"] = float(np.sum(pair_terms, dtype=np.float64))
+        sides["pair_products(u, v).sum()"] = float(
+            np.sum(pair_products, dtype=np.float64)
+        )
     for side, value in sides.items():
         scale = max(abs(reference), abs(value))
         if not abs(value - reference) <= PROBABILITY_SUM_TOLERANCE * scale:
@@ -2988,6 +3032,36 @@ def _check_operator_adjoint(
                 "weight), and pair_products must split probabilities * (T @ "
                 "values) by discrete state pair.",
             )
+    if not pairs:
+        return
+    for product, separate, fused in (
+        ("backward(v)", backward, fused_backward),
+        ("pair_products(u, v)", pair_products, fused_pairs),
+    ):
+        if np.shape(fused) != np.shape(separate):
+            got = f"shape {np.shape(fused)} against {np.shape(separate)}"
+        else:
+            difference = np.abs(np.asarray(fused) - separate).max()
+            if difference <= PROBABILITY_SUM_TOLERANCE * np.max(separate):
+                continue
+            got = (
+                f"entries up to {difference:.6g} apart, where the largest is "
+                f"{np.max(separate):.6g}"
+            )
+        msg = (
+            "transition_operator.backward_and_pairs disagrees with its separate "
+            "products"
+        )
+        raise ValidationError(
+            msg,
+            expected=f"backward_and_pairs(v, u) to return {product}, within "
+            f"{PROBABILITY_SUM_TOLERANCE:g} of its largest entry",
+            got=got,
+            hint="backward_and_pairs(values, filtered, weight) must return "
+            "(backward(values, weight), pair_products(filtered, values, "
+            "weight)); subclassing TransitionOperator without overriding it "
+            "does.",
+        )
 
 
 def _validate_hmm_inputs(
@@ -3976,16 +4050,24 @@ def _chunked_filter_smoother(
 
         chunk_increments.append(increments)
 
-    marginal_likelihood = 0.0
-    for increments in chunk_increments:
-        marginal_likelihood += _float64_evidence(increments)
+    all_increments = [np.asarray(increments) for increments in chunk_increments]
     del chunk_increments
+    marginal_likelihood = 0.0
+    for increments in all_increments:
+        marginal_likelihood += _float64_evidence(increments)
+    # A row predicted without any mass has a -inf increment.
+    if np.isneginf(marginal_likelihood):
+        lost = ~np.concatenate(predictive_state_probabilities).any(axis=1)
+        if lost.any():
+            _raise_lost_prediction(int(np.argmax(lost)))
     degenerate_time_indices = np.concatenate(degenerate_indices)
     _report_degenerate_and_nan_timesteps(
         len(degenerate_time_indices),
         n_nan_total,
         n_time,
-        marginal_log_likelihood=float(marginal_likelihood),
+        n_skipped=_count_skipped_steps(
+            np.concatenate(all_increments), len(degenerate_time_indices)
+        ),
     )
 
     if accumulated_log_likelihoods is not None:
@@ -4187,7 +4269,9 @@ def chunked_filter_smoother(
         probability contract of its parameter description; or
         ``log_likelihood_func`` returns the wrong shape.
     DataError
-        If a log likelihood outside the bins marked missing is NaN or ``+inf``.
+        If a log likelihood outside the bins marked missing is NaN or ``+inf``,
+        or a time bin's predicted distribution is all zeros: every state bin
+        possible at the time bin before has an all-zero transition row.
     """
     _, n_states = _validate_hmm_inputs(
         n_time=_validate_time_edges(time_edges),
@@ -4637,9 +4721,7 @@ def filter_covariate_dependent(
     ``_condition_on`` also falls back (and marks the step ``-inf`` in the
     marginal) when the Bayes normalizer is zero for a *finite*-likelihood step —
     a prediction/likelihood support mismatch or an underflow. Such a step is not
-    all-``-inf``, so it is surfaced separately: when the returned marginal
-    log-likelihood is ``-inf`` but no step was all-``-inf``, an additional
-    ``logger.warning`` is emitted.
+    all-``-inf``, so a separate ``logger.warning`` counts them.
     """
     if not _is_traced(
         initial_distribution,
@@ -4657,7 +4739,7 @@ def filter_covariate_dependent(
             log_likelihoods=log_likelihoods,
             initial_mass_loss=True,
         )
-    (marginal, predicted_probs_next), (filtered, predicted, _) = (
+    (marginal, predicted_probs_next), (filtered, predicted, increments) = (
         _filter_covariate_dependent_jit(
             initial_distribution,
             discrete_transition_matrix,
@@ -4666,9 +4748,7 @@ def filter_covariate_dependent(
             log_likelihoods,
         )
     )
-    # Forwarding the marginal surfaces support-mismatch / underflow steps that
-    # are not all-(-inf).
-    _report_degenerate_timesteps(log_likelihoods, marginal_log_likelihood=marginal)
+    _report_degenerate_timesteps(log_likelihoods, increments)
     return (marginal, predicted_probs_next), (filtered, predicted)
 
 
@@ -4996,7 +5076,9 @@ def chunked_filter_smoother_covariate_dependent(
         probability contract of its parameter description; or
         ``log_likelihood_func`` returns the wrong shape.
     DataError
-        If a log likelihood outside the bins marked missing is NaN or ``+inf``.
+        If a log likelihood outside the bins marked missing is NaN or ``+inf``,
+        or a time bin's predicted distribution is all zeros: every state bin
+        possible at the time bin before has an all-zero transition row.
     """
     _, n_states = _validate_hmm_inputs(
         n_time=_validate_time_edges(time_edges),

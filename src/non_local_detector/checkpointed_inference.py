@@ -32,10 +32,12 @@ from non_local_detector.core import (
     _call_log_likelihood_chunk,
     _check_operator_rows,
     _check_shape,
+    _count_skipped_steps,
     _CovariateTransition,
     _degenerate_and_nan_masks_device,
     _filter_scan,
     _float64_evidence,
+    _raise_lost_prediction,
     _report_degenerate_and_nan_timesteps,
     _require_row_slice_aware,
     _smoother_scan,
@@ -695,7 +697,9 @@ def checkpointed_forward_backward(
         callback that returns the wrong shape, changes between passes, or is
         not ``row_slice_aware`` although ``chunk_size`` splits the rows.
     DataError
-        If a log likelihood outside the bins marked missing is NaN or ``+inf``.
+        If a log likelihood outside the bins marked missing is NaN or ``+inf``,
+        or a time bin's predicted distribution is all zeros: every state bin
+        possible at the time bin before has an all-zero transition row.
     TypeError
         If ``transition_operator`` is not a registered JAX pytree implementing
         :class:`~non_local_detector.core.TransitionProducts`, or, with
@@ -981,6 +985,7 @@ def checkpointed_forward_backward(
 
     degenerate_rows = np.zeros(n_time, dtype=bool)
     n_nan = 0
+    n_skipped = 0
     pair_statistics = transition_statistics is not None
     statistics = (
         np.zeros((n_states, n_states))
@@ -1103,7 +1108,7 @@ def checkpointed_forward_backward(
                 increments: Any,
             ) -> Any:
                 """Pull one dispatched chunk's results to the host and checkpoint it."""
-                nonlocal n_nan
+                nonlocal n_nan, n_skipped
                 for store, rows, place in kept:
                     # An array, or a chunk's filtered and predicted rows.
                     nbytes = sum(leaf.nbytes for leaf in jax.tree.leaves(rows))
@@ -1124,7 +1129,9 @@ def checkpointed_forward_backward(
                 diagnostics["checkpoint_bytes"] += checkpoint.stat().st_size
                 degenerate = np.asarray(degenerate)
                 degenerate_rows[start:stop] = degenerate
-                diagnostics["n_degenerate"] += int(degenerate.sum())
+                n_degenerate = int(degenerate.sum())
+                diagnostics["n_degenerate"] += n_degenerate
+                n_skipped += _count_skipped_steps(increments, n_degenerate)
                 n_nan += int(np.asarray(nan).sum())
                 return (
                     _float64_evidence(increments)
@@ -1174,7 +1181,7 @@ def checkpointed_forward_backward(
                         None if weights is None else jnp.asarray(weights[start:stop]),
                         transition_operator,
                         keep_rows=rows_place is not None,
-                        keep_increments=evidence_accumulation == "stable",
+                        keep_increments=True,
                     )
                     if rows_place is not None:
                         filtered, predictive, increments = out
@@ -1192,17 +1199,46 @@ def checkpointed_forward_backward(
                 if pending is not None:
                     yield finish_forward_chunk(*pending)
 
+            def raise_if_prediction_lost() -> None:
+                """Raise if a row's predicted distribution is all zeros.
+
+                Zero predictions persist, so there is none unless the one after
+                the last row is zero (which alone is harmless). The first is in
+                the last chunk that starts from a nonzero one, which is
+                filtered again, or is the next chunk's first row.
+                """
+                for start in reversed(boundaries):
+                    with np.load(folder / f"{start}.npz") as checkpoint:
+                        prior = checkpoint["predicted"]
+                    if prior.any():
+                        break
+                stop = min(start + chunk_size, n_time)
+                _, (_, predicted_rows, _) = _forward_chunk(
+                    jnp.asarray(prior),
+                    jnp.asarray(0, dtype=dtype),
+                    jnp.asarray(likelihood_rows[start])
+                    if start in likelihood_rows
+                    else likelihood(start, stop)[0],
+                    None if weights is None else jnp.asarray(weights[start:stop]),
+                    transition_operator,
+                    keep_rows=True,
+                )
+                lost = ~np.asarray(predicted_rows).any(axis=1)
+                if lost.any():
+                    _raise_lost_prediction(start + int(np.argmax(lost)))
+                if stop < n_time:
+                    _raise_lost_prediction(stop)
+
             if evidence_accumulation == "stable":
                 marginal = _sum_evidence(forward_increment_sums())
             else:
                 for _ in forward_increment_sums():
                     pass
                 marginal = float(evidence)
+            if not np.asarray(predicted).any():
+                raise_if_prediction_lost()
             _report_degenerate_and_nan_timesteps(
-                diagnostics["n_degenerate"],
-                n_nan,
-                n_time,
-                marginal_log_likelihood=marginal,
+                diagnostics["n_degenerate"], n_nan, n_time, n_skipped=n_skipped
             )
             next_smoothed = jnp.asarray(initial)
             # The smoother divides the smoothed row after a chunk's last row by

@@ -3742,7 +3742,9 @@ class ClusterlessDetector(_DetectorBase):
         ------
         DataError
             If a log likelihood outside the bins marked missing is NaN or
-            ``+inf``.
+            ``+inf``, or if the data leave only position bins that no
+            transition leaves (all-zero rows, such as an ``EmpiricalMovement``
+            bin the animal was never seen to leave).
 
         Examples
         --------
@@ -4030,7 +4032,9 @@ class ClusterlessDetector(_DetectorBase):
         ------
         DataError
             If a log likelihood outside the bins marked missing is NaN or
-            ``+inf``.
+            ``+inf``, or if the data leave only position bins that no
+            transition leaves (all-zero rows, such as an ``EmpiricalMovement``
+            bin the animal was never seen to leave).
 
         Notes
         -----
@@ -4772,7 +4776,9 @@ class SortedSpikesDetector(_DetectorBase):
         ------
         DataError
             If a log likelihood outside the bins marked missing is NaN or
-            ``+inf``.
+            ``+inf``, or if the data leave only position bins that no
+            transition leaves (all-zero rows, such as an ``EmpiricalMovement``
+            bin the animal was never seen to leave).
         """
         return self._predict_spikes(
             (spike_times,),
@@ -5017,7 +5023,9 @@ class SortedSpikesDetector(_DetectorBase):
         ------
         DataError
             If a log likelihood outside the bins marked missing is NaN or
-            ``+inf``.
+            ``+inf``, or if the data leave only position bins that no
+            transition leaves (all-zero rows, such as an ``EmpiricalMovement``
+            bin the animal was never seen to leave).
 
         Notes
         -----

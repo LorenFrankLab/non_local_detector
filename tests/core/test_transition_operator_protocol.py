@@ -518,6 +518,48 @@ def test_checkpointed_rejects_pair_products_that_disagree_with_backward():
     )
 
 
+class _WrongFusedProducts(_StationaryTransition):
+    """Correct separate products, one wrong output of the fused one."""
+
+    wrong = "pairs"
+
+    def backward_and_pairs(self, values, filtered, weight=None):
+        backward, pairs = super().backward_and_pairs(values, filtered, weight)
+        if self.wrong == "pairs":
+            # The sum over pairs, which the smoother's normalizer shares, is
+            # right: only the split between the states is not.
+            return backward, pairs.T
+        return backward[::-1], pairs
+
+
+@jax.tree_util.register_pytree_node_class
+class _TransposedFusedPairs(_WrongFusedProducts):
+    pass
+
+
+@jax.tree_util.register_pytree_node_class
+class _ReversedFusedBackward(_WrongFusedProducts):
+    wrong = "backward"
+
+
+@pytest.mark.parametrize(
+    ("operator_type", "product"),
+    [
+        (_TransposedFusedPairs, "pair_products(u, v)"),
+        (_ReversedFusedBackward, "backward(v)"),
+    ],
+)
+def test_checkpointed_rejects_a_wrong_fused_product(operator_type, product):
+    """The smoother reads its statistics from ``backward_and_pairs`` alone."""
+    operator = operator_type(_matrix(), jnp.asarray(STATE_IND), 2)
+    _rejects_before_any_callback(
+        operator,
+        "transition_operator.backward_and_pairs disagrees with its separate products",
+        product,
+        transition_statistics="counts",
+    )
+
+
 def test_checkpointed_rejects_pair_products_of_another_shape():
     """Statistics are accumulated per discrete state pair of ``state_ind``."""
     operator = _StationaryTransition(_matrix(), jnp.asarray(STATE_IND), 3)
