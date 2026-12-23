@@ -2249,6 +2249,7 @@ def test_heavy_tail_mark_update_maximizes_expected_complete_data_likelihood():
             np.concatenate([previous.means[k], np.zeros(2 * n_ch)]),
             method="BFGS",
         )
+        assert best.success, best.message
         # The numerical maximizer is accurate to ~1e-5 (gradient tolerance).
         np.testing.assert_allclose(updated.means[k], best.x[:n_ch], rtol=0, atol=1e-4)
         factor = cholesky(best.x)
