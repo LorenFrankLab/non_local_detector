@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Filtering: a custom operator's transition counts are checked
+
+- **Changed:** with `transition_statistics`, `checkpointed_forward_backward` also checks that a custom transition operator's `backward_and_pairs` returns what its `backward` and `pair_products` do, and raises a `ValidationError` otherwise. The expected transition counts come from that method alone, so an error there gave wrong counts silently.
+
 ### Filtering: on the CPU, keeping the filtered rows does not change the results
 
 - **Fixed:** with jaxlib 0.12.2 on the CPU, a filter pass that keeps its filtered rows and one that does not could round differently, by about 1e-7 relative in float32 log normalizers: the compiler can merge the conditioning product into the transition's sum as one rounding step, and does so differently in the two programs. The conditioned row is now computed on its own on the CPU. With JAX 0.9.0 the results are bit-identical to before and the CPU time per time bin is unchanged; on a GPU nothing changes.

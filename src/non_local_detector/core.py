@@ -2766,7 +2766,7 @@ def _operator_adjoint_terms(
     weight: jax.Array | None,
     *,
     pairs: bool,
-) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+) -> tuple[jax.Array, jax.Array, jax.Array, tuple[jax.Array, ...] | None]:
     """Both sides of ``left @ T @ right`` and, optionally, its state-pair terms.
 
     Parameters
@@ -2778,7 +2778,8 @@ def _operator_adjoint_terms(
     weight : jax.Array, shape (n_states, n_states), or None
         Per-row discrete weight, None for a stationary operator.
     pairs : bool
-        Also return ``operator.pair_products(left, right, weight)``.
+        Also return ``operator.pair_products(left, right, weight)`` and
+        ``operator.backward_and_pairs(right, left, weight)``.
 
     Returns
     -------
@@ -2786,21 +2787,26 @@ def _operator_adjoint_terms(
         ``left @ backward(right)``.
     through_forward : jax.Array, shape ()
         ``forward(left) @ right``.
-    pair_terms : jax.Array, shape (n_states, n_states), or None
+    backward : jax.Array, shape (n_state_bins,)
+        ``backward(right)``.
+    pair_terms : tuple of jax.Array, or None
+        The pair products, shape (n_states, n_states), then the two outputs of
+        ``backward_and_pairs``.
     """
     precision = jax.lax.Precision.HIGHEST
-    through_backward = jnp.dot(
-        left, operator.backward(right, weight), precision=precision
-    )
+    backward = operator.backward(right, weight)
+    through_backward = jnp.dot(left, backward, precision=precision)
     through_forward = jnp.dot(
         operator.forward(left, weight), right, precision=precision
     )
-    pair_terms = (
-        cast(TransitionOperator, operator).pair_products(left, right, weight)
-        if pairs
-        else None
-    )
-    return through_backward, through_forward, pair_terms
+    pair_terms = None
+    if pairs:
+        paired = cast(TransitionOperator, operator)
+        pair_terms = (
+            paired.pair_products(left, right, weight),
+            *paired.backward_and_pairs(right, left, weight),
+        )
+    return through_backward, through_forward, backward, pair_terms
 
 
 def _check_operator_rows(
@@ -2831,7 +2837,10 @@ def _check_operator_rows(
     agree, and so must the sum of ``pair_products(u, v)`` with
     ``pair_states``, to a relative ``PROBABILITY_SUM_TOLERANCE``. With
     nonnegative terms there is no cancellation, so float32 rounding stays
-    far below it (about 1e-6 for 2,000 dense bins).
+    far below it (about 1e-6 for 2,000 dense bins). With ``pair_states``,
+    ``backward_and_pairs``, the only product the smoother takes its
+    statistics from, must also return what ``backward`` and
+    ``pair_products`` do, to that tolerance of each one's largest entry.
 
     Parameters
     ----------
@@ -2856,9 +2865,10 @@ def _check_operator_rows(
         or ``ValueError``, or the row sums do not have one entry per state
         bin, are not finite, are negative, or exceed 1 (per target state
         with weights) beyond ``PROBABILITY_SUM_TOLERANCE``; or if
-        ``forward``, ``backward`` and ``pair_products`` disagree on the
-        probes, ``pair_products`` has another shape, or applying them to the
-        probes raises ``TypeError`` or ``ValueError``.
+        ``forward``, ``backward``, ``pair_products`` and
+        ``backward_and_pairs`` disagree on the probes, ``pair_products`` has
+        another shape, or applying them to the probes raises ``TypeError`` or
+        ``ValueError``.
     """
     name = "transition_operator"
     weight = (
@@ -2945,7 +2955,7 @@ def _check_operator_adjoint(
         weight /= weight.sum(axis=1, keepdims=True)
     pairs = pair_states is not None
     try:
-        through_backward, through_forward, pair_terms = jax.device_get(
+        through_backward, through_forward, backward, pair_terms = jax.device_get(
             _operator_adjoint_terms(operator, left, right, weight, pairs=pairs)
         )
     except (TypeError, ValueError) as error:
@@ -2957,23 +2967,28 @@ def _check_operator_adjoint(
             + ("" if weight is None else f" with a ({n_states}, {n_states}) weight"),
             got=f"{type(error).__name__}: {error}",
             hint="forward must act on the same state bins as backward; "
-            "transition statistics also need pair_products, with the discrete "
-            "state of each bin.",
+            "transition statistics also need pair_products and "
+            "backward_and_pairs, with the discrete state of each bin.",
         ) from error
-    if pairs and np.shape(pair_terms) != (pair_states, pair_states):
+    pair_products, fused_backward, fused_pairs = cast(
+        "tuple[Any, Any, Any]", pair_terms or (None, None, None)
+    )
+    if pairs and np.shape(pair_products) != (pair_states, pair_states):
         msg = "transition_operator.pair_products has the wrong shape"
         raise ValidationError(
             msg,
             expected=f"shape ({pair_states}, {pair_states}), one term per "
             "pair of discrete states",
-            got=f"shape {np.shape(pair_terms)}",
+            got=f"shape {np.shape(pair_products)}",
             hint="The operator's discrete states must be those of state_ind "
             "and discrete_transition_matrix.",
         )
     reference = float(through_backward)
     sides = {"forward(u) @ v": float(through_forward)}
     if pairs:
-        sides["pair_products(u, v).sum()"] = float(np.sum(pair_terms, dtype=np.float64))
+        sides["pair_products(u, v).sum()"] = float(
+            np.sum(pair_products, dtype=np.float64)
+        )
     for side, value in sides.items():
         scale = max(abs(reference), abs(value))
         if not abs(value - reference) <= PROBABILITY_SUM_TOLERANCE * scale:
@@ -2988,6 +3003,36 @@ def _check_operator_adjoint(
                 "weight), and pair_products must split probabilities * (T @ "
                 "values) by discrete state pair.",
             )
+    if not pairs:
+        return
+    for product, separate, fused in (
+        ("backward(v)", backward, fused_backward),
+        ("pair_products(u, v)", pair_products, fused_pairs),
+    ):
+        if np.shape(fused) != np.shape(separate):
+            got = f"shape {np.shape(fused)} against {np.shape(separate)}"
+        else:
+            difference = np.abs(np.asarray(fused) - separate).max()
+            if difference <= PROBABILITY_SUM_TOLERANCE * np.max(separate):
+                continue
+            got = (
+                f"entries up to {difference:.6g} apart, where the largest is "
+                f"{np.max(separate):.6g}"
+            )
+        msg = (
+            "transition_operator.backward_and_pairs disagrees with its separate "
+            "products"
+        )
+        raise ValidationError(
+            msg,
+            expected=f"backward_and_pairs(v, u) to return {product}, within "
+            f"{PROBABILITY_SUM_TOLERANCE:g} of its largest entry",
+            got=got,
+            hint="backward_and_pairs(values, filtered, weight) must return "
+            "(backward(values, weight), pair_products(filtered, values, "
+            "weight)); subclassing TransitionOperator without overriding it "
+            "does.",
+        )
 
 
 def _validate_hmm_inputs(
