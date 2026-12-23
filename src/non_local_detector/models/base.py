@@ -2776,7 +2776,7 @@ class _DetectorBase(
         for environment, grid_before, was_measured in zip(
             self.environments_,
             grids_before,
-            state_space.has_measured_layouts or (False,) * len(grids_before),
+            state_space.has_measured_layouts,
             strict=True,
         ):
             if was_measured or environment.track_graph is None:

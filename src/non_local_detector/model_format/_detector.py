@@ -949,7 +949,7 @@ def detector_documents(
     # built, on a grid saved before edges were measured.
     for entry, was_measured in zip(
         state["environments"],
-        detector.state_space_.has_measured_layouts or (False,) * len(environments),
+        detector.state_space_.has_measured_layouts,
         strict=True,
     ):
         if entry.get("has_measured_layout", False) and not was_measured:

@@ -101,7 +101,8 @@ class StateSpace:
     has_measured_layouts : tuple of bool, length n_environments
         ``PlaceGrid.has_measured_layout`` of each fitted environment when the
         transition was built on it. The environments can be refitted since.
-        Empty if saved before that was recorded: then none had it.
+        By default all False, as for a state space saved before that was
+        recorded.
     """
 
     state_names: tuple[str, ...]
@@ -118,17 +119,25 @@ class StateSpace:
     transition_operator: "BlockTransitionOperator | None"
     transition_representation: TransitionRepresentation
     max_dense_transition_bytes: int
-    # The class default is also what a state space pickled without it reads.
     has_measured_layouts: tuple[bool, ...] = ()
 
     def __post_init__(self) -> None:
-        """Make the arrays read-only: decoding reads them."""
+        """Fill in ``has_measured_layouts`` and make the arrays read-only."""
+        self._fill_measured_layouts()
         self._set_arrays_read_only()
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         """Restore a copy or a pickle, whose arrays come back writable."""
         self.__dict__.update(state)
+        self._fill_measured_layouts()
         self._set_arrays_read_only()
+
+    def _fill_measured_layouts(self) -> None:
+        # Empty is the class default, which a pickle without the field reads.
+        if not self.has_measured_layouts:
+            object.__setattr__(
+                self, "has_measured_layouts", (False,) * len(self.environments)
+            )
 
     def _set_arrays_read_only(self) -> None:
         for array in (
