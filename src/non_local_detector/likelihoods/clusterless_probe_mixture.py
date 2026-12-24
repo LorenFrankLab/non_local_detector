@@ -196,9 +196,13 @@ _E_STEP_BLOCK = 4096
 # measured.
 _E_STEP_CHUNK = 16
 _E_STEP_CHUNK_ELEMENTS = 1 << 27
-# Spikes per block of the device position-free responsibilities (bounds the
-# float64 (block, n_components, n_channels) workspace).
+# Most spikes per block of the device kernels that take one electrode at a
+# time (the position-free responsibilities, the stationarity check), and the
+# most bytes of one of their float64 (block, n_components, local_width)
+# arrays, a few of which are live at once: past it a block takes fewer spikes
+# (_position_free_block).
 _POSITION_FREE_BLOCK = 8192
+_POSITION_FREE_ARRAY_BYTES = 128 * 2**20
 # Bounds a float64 array over the position cells: the (2, block, n_cells)
 # one-hot share spread of a _position_free_statistics_block call (blocks hold
 # fewer rows where there are many position cells), and the (n_electrodes,
@@ -6313,6 +6317,23 @@ def _position_free_responsibilities_block(
     return jnp.exp(log_joint - log_total[:, None])
 
 
+def _position_free_block(mixture: ProbeMarkMixture, n_padded_components: int) -> int:
+    """Rows per block of the device kernels that take one electrode at a time.
+
+    ``_POSITION_FREE_BLOCK``, or the largest power of two that keeps a float64
+    (block, ``n_padded_components``, local width) array within
+    ``_POSITION_FREE_ARRAY_BYTES``. It does not depend on the spikes, so
+    electrodes with different spike counts share compiled kernels.
+    """
+    local_width, _ = _batch_widths(mixture, _shared_channel_count(mixture))
+    return min(
+        _POSITION_FREE_BLOCK,
+        power_of_two_below(
+            _POSITION_FREE_ARRAY_BYTES // (8 * n_padded_components * local_width)
+        ),
+    )
+
+
 def _padded_device_marks(
     mixture: ProbeMarkMixture, marks_whitened: np.ndarray, block: int
 ) -> np.ndarray:
@@ -6376,7 +6397,7 @@ def _position_free_statistics_device(
     Notes
     -----
     Padded by ``_padded_device_marks``, in blocks of
-    ``_POSITION_FREE_BLOCK`` rows (fewer with many position cells:
+    ``_position_free_block`` rows (fewer with many position cells:
     ``_CELL_ARRAY_BYTES``); padding rows have no share. Each block's
     sums are one-hot products, and the blocks' sums are added in order, so
     they do not vary from run to run. Only the sums come back from the
@@ -6397,7 +6418,7 @@ def _position_free_statistics_device(
         )
     n_spikes = len(marks_whitened)
     block = min(
-        _POSITION_FREE_BLOCK,
+        _position_free_block(mixture, n_padded_components),
         power_of_two_below(_CELL_ARRAY_BYTES // (16 * n_cells)),
     )
     marks = _padded_device_marks(mixture, marks_whitened, block)
@@ -6530,7 +6551,7 @@ def _position_free_statistics_by_runs(
 
     Notes
     -----
-    Padded by ``_padded_device_marks``, in blocks of ``_POSITION_FREE_BLOCK``
+    Padded by ``_padded_device_marks``, in blocks of ``_position_free_block``
     rows; padding rows have no share. Each block's sums are taken as the
     batched E-step's (``_count_layout``, ``_block_counts``): each cell's
     entries are summed in sorted order, so the work does not grow with the
@@ -6538,7 +6559,7 @@ def _position_free_statistics_by_runs(
     vary from run to run.
     Only the sums come back from the device.
     """
-    block = _POSITION_FREE_BLOCK
+    block = _position_free_block(mixture, n_padded_components)
     marks = _padded_device_marks(mixture, marks_whitened, block)
     n_padded = len(marks)
     background = pad_rows(np.asarray(log_background, dtype=np.float64), n_padded)
@@ -6644,10 +6665,10 @@ def _best_component_distance_device(
     Notes
     -----
     Padded by ``_padded_device_marks``, in blocks of
-    ``_POSITION_FREE_BLOCK`` rows, so electrodes share compiled kernels.
+    ``_position_free_block`` rows, so electrodes share compiled kernels.
     """
     n_spikes = len(marks)
-    block = _POSITION_FREE_BLOCK
+    block = _position_free_block(mixture, n_padded_components)
     padded = _padded_device_marks(mixture, mixture.whiten_marks(marks), block)
     with _accelerator_turn(), _float64_context():
         parameters, log_weights = _device_mixture(
