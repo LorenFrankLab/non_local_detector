@@ -266,14 +266,14 @@ class TestGetBinIndSnapWarning:
         g.add_node(3, pos=(102.0, 0.0))
         g.add_edge(0, 1, distance=50.0, edge_id=0)
         g.add_edge(2, 3, distance=50.0, edge_id=1)
-        # Small gap (edge_spacing=2) with large bins (place_bin_size=5) so any
-        # snap distance stays under the 2 x 5 = 10 threshold.
+        # A gap no wider than a bin (place_bin_size=5), so any snap distance
+        # stays under the 2 x 5 + 5 = 15 threshold.
         env = Environment(
             environment_name="small-gap",
             place_bin_size=5.0,
             track_graph=g,
             edge_order=[(0, 1), (2, 3)],
-            edge_spacing=2.0,
+            edge_spacing=5.0,
         )
         position_1d = np.concatenate(
             [np.linspace(0.0, 50.0, 30), np.linspace(52.0, 102.0, 30)]

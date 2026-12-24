@@ -86,6 +86,7 @@ def y_track():
     return track(
         {0: (0.0, 0.0), 1: (0.0, 50.0), 2: (-15.0, 70.0), 3: (20.0, 70.0)},
         [(0, 1), (1, 2), (1, 3)],
+        edge_spacing=[0.0, 2.0],
     )
 
 
@@ -158,8 +159,9 @@ def test_uniform_density_stays_uniform_on_a_track_graph_with_unequal_bins():
     for _ in range(n_steps):
         probability = probability @ transition
 
+    interior = widths > 0
     np.testing.assert_allclose(
-        probability / (widths / widths.sum()),
+        probability[interior] / (widths / widths.sum())[interior],
         1.0,
         **uniform_density_scaling(n_steps),
     )
@@ -201,13 +203,13 @@ def test_zero_mean_walk_in_a_field_with_a_hole_is_the_balanced_gaussian():
 
 
 def _track_distances(env: Environment) -> np.ndarray:
-    """Shortest distances along the track between bin centres, from the graph.
+    """Shortest distances along the track between interior bin centres, from the graph.
 
     Each bin centre is placed on its edge at its Euclidean distance from the
     edge's first node; a graph of the nodes and centres joined in order along
     each edge gives the distances by Dijkstra.
     """
-    centers = env.place_bin_centers_nodes_df_
+    centers = env.place_bin_centers_nodes_df_[env.is_track_interior_flat_]
     graph = nx.Graph()
     for node1, node2, data in env.track_graph.edges(data=True):
         start = np.asarray(env.track_graph.nodes[node1]["pos"])
@@ -230,8 +232,8 @@ def test_zero_mean_walk_on_a_track_graph_is_the_volume_balanced_gaussian():
     density of the distance along the track and ``w`` each bin's width (its
     edge's length over its number of bins), by Sinkhorn balancing."""
     env = y_track()
-    assert env.is_track_interior_flat_.all()
-    edge_id = env.place_bin_centers_nodes_df_.edge_id.to_numpy()
+    interior = env.is_track_interior_flat_
+    edge_id = env.place_bin_centers_nodes_df_.edge_id.to_numpy()[interior]
     edge_length = {
         data["edge_id"]: data["distance"]
         for _, _, data in env.track_graph.edges(data=True)
@@ -242,7 +244,10 @@ def test_zero_mean_walk_on_a_track_graph_is_the_volume_balanced_gaussian():
     transition = RandomWalk().make_state_transition([env])
 
     np.testing.assert_allclose(
-        transition, balanced_kernel(kernel, widths), rtol=0, atol=REFERENCE_ATOL
+        transition[np.ix_(interior, interior)],
+        balanced_kernel(kernel, widths),
+        rtol=0,
+        atol=REFERENCE_ATOL,
     )
 
 

@@ -537,6 +537,27 @@ def set_place_grid(environment, **fields):
     return environment
 
 
+@contextmanager
+def accept_touching_edges():
+    """Run as versions that accepted touching edges did.
+
+    For tests of what saved models still run: ``fit_place_grid`` refuses edges
+    that touch in the 1-D layout at different nodes.
+    """
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(
+            "non_local_detector.environment._disconnected_neighbors",
+            lambda configuration: [],
+        )
+        yield
+
+
+def fit_touching_edges(environment):
+    """Fit a track's grid under ``accept_touching_edges``."""
+    with accept_touching_edges():
+        return environment.fit_place_grid()
+
+
 def make_state_bins_results(
     state_names,
     position_columns,

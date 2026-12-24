@@ -12,6 +12,9 @@ mix the earlier operator's fitted occupancy with the new kernel, so decoding
 it asks for a refit; fitting it again gives the new operator's model. The
 saved model files also hold main's ``RandomWalk`` block, which a load now
 rebuilds with a uniform stationary density, so each of them asks for a refit.
+
+The T-maze was laid out without gaps, which a new fit refuses
+(``tests/model_format/test_saved_touching_arms.py``): refits here add one.
 """
 
 import pickle
@@ -22,11 +25,12 @@ import pytest
 from sklearn.base import clone
 
 from non_local_detector import time_edges_from_centers
-from non_local_detector.exceptions import ValidationError
+from non_local_detector.exceptions import ParameterWarning, ValidationError
 from non_local_detector.likelihoods.diffusion import DIFFUSION_OPERATOR
 from non_local_detector.models.base import ClusterlessDetector, SortedSpikesDetector
 from tests.conftest import (
     FLOAT32_ROUNDING,
+    accept_touching_edges,
     em_stops_at_max_iter,
     exact_on_cpu,
 )
@@ -37,6 +41,8 @@ CLUSTERLESS = "nonlocal_clusterless_diffusion_tmaze"
 # A float32 posterior decoded now against the one main pickled: 0.36 of
 # FLOAT32_ROUNDING on the A100.
 PICKLED_POSTERIOR_FLOAT32 = {"rtol": 1e-6, "atol": 2e-6}
+# The bin size, between the arms that touch, which are the last two edges.
+EDGE_SPACING = [0.0, 0.0, 3.0]
 
 
 @pytest.fixture(scope="module")
@@ -106,7 +112,8 @@ def test_sorted_diffusion_detector_pickled_by_main_decodes_as_main_did(name, rec
     Local state included, to 11d9b3de's own posterior."""
     detector = _load(name, "pickle", SortedSpikesDetector)
 
-    posterior = _decode(detector, recording)
+    with pytest.warns(ParameterWarning, match="saved by a version"):
+        posterior = _decode(detector, recording)
 
     reference = pickle.loads(
         (ARTIFACTS / "diffusion_tmaze_reference.pkl").read_bytes()
@@ -131,6 +138,10 @@ def test_model_file_saved_by_main_asks_for_a_refit_of_its_random_walk(name, reco
     assert "refit the model" in str(error.value)
 
 
+@pytest.mark.filterwarnings(
+    "ignore:Environment '' was saved by a version that accepted edges:"
+    "non_local_detector.exceptions.ParameterWarning"
+)
 def test_clusterless_diffusion_detector_pickled_by_main_asks_for_a_refit(recording):
     """A clusterless diffusion detector pickled by 11d9b3de loads, records no
     diffusion operator, and decoding it asks for a refit."""
@@ -151,22 +162,25 @@ def test_refitting_the_encoding_of_a_main_clusterless_detector_uses_the_new_oper
     fresh fit gives, with the operator recorded, and it decodes. Its
     transitions, which ``fit_encoding_model`` leaves alone, are still the
     ones 11d9b3de built, so its posterior is not a fresh fit's."""
-    detector = _load(CLUSTERLESS, "pickle", ClusterlessDetector)
-    fresh = clone(detector).fit(*_training_data(recording))
+    # Stands in for a detector whose track has no touching edges: an encoding
+    # refit of this one is refused.
+    with accept_touching_edges():
+        detector = _load(CLUSTERLESS, "pickle", ClusterlessDetector)
+        fresh = clone(detector).fit(*_training_data(recording))
 
-    detector.fit_encoding_model(*_training_data(recording))
+        detector.fit_encoding_model(*_training_data(recording))
 
-    for key, encoding_model in detector.encoding_model_.items():
-        assert encoding_model["diffusion_operator"] == DIFFUSION_OPERATOR
-        expected = fresh.encoding_model_[key]
-        for array in ("occupancy", "summed_ground_process_intensity", "bin_sizes"):
-            np.testing.assert_array_equal(encoding_model[array], expected[array])
-    posterior = _decode(detector, recording, clusterless=True)
-    interior = ~np.isnan(posterior).all(axis=0)
-    assert np.isfinite(posterior[:, interior]).all()
-    np.testing.assert_allclose(
-        posterior[:, interior].sum(axis=1), 1.0, **FLOAT32_ROUNDING
-    )
+        for key, encoding_model in detector.encoding_model_.items():
+            assert encoding_model["diffusion_operator"] == DIFFUSION_OPERATOR
+            expected = fresh.encoding_model_[key]
+            for array in ("occupancy", "summed_ground_process_intensity", "bin_sizes"):
+                np.testing.assert_array_equal(encoding_model[array], expected[array])
+        posterior = _decode(detector, recording, clusterless=True)
+        interior = ~np.isnan(posterior).all(axis=0)
+        assert np.isfinite(posterior[:, interior]).all()
+        np.testing.assert_allclose(
+            posterior[:, interior].sum(axis=1), 1.0, **FLOAT32_ROUNDING
+        )
 
 
 @em_stops_at_max_iter
@@ -178,6 +192,8 @@ def test_estimating_parameters_of_a_main_clusterless_detector_refits_it_first(
     any E-step, so on the detector fitted by 11d9b3de it runs as on a fresh
     detector: the earlier operator's statistics are never decoded."""
     detector = _load(CLUSTERLESS, "pickle", ClusterlessDetector)
+    for environment in detector.environments:
+        environment.edge_spacing = EDGE_SPACING
     fresh = clone(detector)
     time, position, spike_times, features = _training_data(recording)
     options = {

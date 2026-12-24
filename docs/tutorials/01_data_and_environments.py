@@ -584,13 +584,20 @@ ax.set_title(
 plt.show()
 
 # %% [markdown]
-# Without the gap, the bin at the left well would sit right next to the bin at
-# the center junction. The track-graph environment measures distances along
-# the graph, so the random-walk movement model would still keep them apart,
-# but anything that smooths in 1-D, like a kernel density estimate of a place
-# field, would leak firing from the left well onto the right arm. Make each gap
-# several times wider than that smoothing (the `position_std` of a KDE
-# encoding model, about 3.5 cm by default).
+# Without the gap, the left well and the center junction would have the same
+# linear position, and nothing could tell samples at the two apart. Fitting an
+# `Environment` with that layout raises a `ConfigurationError`. The rule is that
+# a gap is needed between consecutive edges `(a, b)` and `(c, d)` wherever `b`
+# and `c` are different nodes: here between `(2, 3)` and `(1, 4)`, which puts
+# node 3 next to node 1. Edges that share a node can need one too. If `(1, 4)`
+# came directly after `(1, 2)`, node 2 would be next to node 1.
+#
+# A gap narrower than a bin gives a warning, because samples at the end of one
+# edge can then be binned on the other if its bins are narrower. And anything
+# that smooths in 1-D, like a kernel density estimate of a place field, leaks
+# firing across a narrow gap. Make each gap several times wider than that
+# smoothing (the `position_std` of a KDE encoding model, about 3.5 cm by
+# default).
 #
 # ### Linearizing position
 #

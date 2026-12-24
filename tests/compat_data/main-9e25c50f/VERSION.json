@@ -1,0 +1,7 @@
+{
+ "commit": "9e25c50f",
+ "python": "3.13.2",
+ "platform": "Linux x86_64",
+ "numpy": "2.4.1",
+ "jax": "0.9.0"
+}

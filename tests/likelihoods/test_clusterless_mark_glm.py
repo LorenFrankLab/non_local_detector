@@ -1429,8 +1429,9 @@ def test_hard_zero_weights_equal_fitting_the_subset(track_1d):
 
 
 def test_track_graph_seam_does_not_leak_between_arms():
-    """With no gap between edges in linear position, a field at the end of one arm
-    stays off the start of the next arm in edge_order, which it does not touch."""
+    """With a gap of one bin between edges in linear position, a field at the end of
+    one arm stays off the start of the next arm in edge_order, which it does not
+    touch."""
     nodes = {0: (0.0, 0.0), 1: (40.0, 0.0), 2: (70.0, 30.0), 3: (70.0, -30.0)}
     edges = [(0, 1), (1, 2), (1, 3)]
     graph = nx.Graph()
@@ -1444,7 +1445,10 @@ def test_track_graph_seam_does_not_leak_between_arms():
             edge_id=edge_id,
         )
     environment = Environment(
-        place_bin_size=1.0, track_graph=graph, edge_order=edges, edge_spacing=0.0
+        place_bin_size=1.0,
+        track_graph=graph,
+        edge_order=edges,
+        edge_spacing=[0.0, 1.0],
     ).fit_place_grid()
     sequence = (0, 1, 2, 1, 3, 1, 0)
     legs = [np.linspace(nodes[a], nodes[b], 1500) for a, b in pairwise(sequence)]

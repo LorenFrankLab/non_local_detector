@@ -80,7 +80,7 @@ def make_w_track_env() -> Environment:
         environment_name="w_track",
         track_graph=make_track_graph(nodes, edges),
         edge_order=edges,
-        edge_spacing=0.0,
+        edge_spacing=[0.0, 0.0, 2.0, 0.0],
         place_bin_size=2.0,
     ).fit_place_grid()
 
