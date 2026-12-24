@@ -498,6 +498,58 @@ def test_training_seconds_by_block_leaves_untracked_gaps_out():
     np.testing.assert_allclose(seconds, [20.0, 10.0, 60.0], **FLOAT64_ROUNDING)
 
 
+def test_device_distances_share_a_kernel_and_bound_its_rows(monkeypatch):
+    """The device scores electrodes of any spike count in full blocks, so 40,
+    130 and 260 spikes compile one kernel. Blocks hold fewer rows where a
+    (rows, components, local width) array would exceed
+    ``_POSITION_FREE_ARRAY_BYTES``; the distances are the host's."""
+    cpm = clusterless_probe_mixture
+    rng = np.random.default_rng(0)
+    n_channels, n_padded_components = 4, 6
+    support = np.tile(np.arange(n_channels, dtype=np.int32), (2, 1))
+    mixture = ProbeMarkMixture(
+        weights=np.array([0.3, 0.7]),
+        means=rng.normal(0.0, 10.0, support.shape),
+        basis=np.tile(np.eye(n_channels), (2, 1, 1)),
+        basis_variances=rng.uniform(1.0, 4.0, support.shape),
+        support_indices=support,
+        support_mask=np.ones(support.shape, dtype=bool),
+        noise_variance=np.ones(n_channels),
+        background_mean=np.zeros(n_channels),
+        noise_whitener=None,
+        log_det_whitener=0.0,
+        contact_positions=None,
+        component_peak_channels=support[:, 0],
+    )
+    marks = rng.normal(0.0, 10.0, (260, n_channels))
+    kernel = cpm._best_component_distance_block
+    rows = []
+
+    def spy(marks_block, *args, **kwargs):
+        rows.append(len(marks_block))
+        return kernel(marks_block, *args, **kwargs)
+
+    monkeypatch.setattr(cpm, "_best_component_distance_block", spy)
+    monkeypatch.setattr(cpm, "_POSITION_FREE_BLOCK", 512)
+    # One byte under the array of 256 rows.
+    monkeypatch.setattr(
+        cpm,
+        "_POSITION_FREE_ARRAY_BYTES",
+        8 * 256 * n_padded_components * n_channels - 1,
+    )
+    kernel.clear_cache()
+    for n in (40, 130, 260):
+        np.testing.assert_allclose(
+            _best_component_distance_device(
+                mixture, marks[:n], n_padded_components=n_padded_components
+            ),
+            _best_component_distance(mixture, marks[:n]),
+            **FLOAT64_RELATIVE,
+        )
+    assert rows == [128] * (1 + 2 + 3)
+    assert kernel._cache_size() == 1
+
+
 @pytest.mark.parametrize(
     "distance",
     [

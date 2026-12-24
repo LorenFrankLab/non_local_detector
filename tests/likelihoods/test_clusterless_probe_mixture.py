@@ -59,6 +59,7 @@ from tests.conftest import (
 from tests.likelihoods.conftest import (
     REGROUPED_FLOAT32,
     capture_variational_fits,
+    count_compilations,
     variational_fit_argument,
 )
 
@@ -1741,25 +1742,28 @@ def test_device_position_free_statistics_run_during_the_accelerator_turn(
     assert not any(outside)
 
 
+@pytest.mark.parametrize("by_runs", [False, True], ids=["one-hot", "cell runs"])
 @pytest.mark.parametrize(
     ("block", "spike_counts"),
     [
-        pytest.param(None, (130, 171, 213, 256), id="one-padded-block"),
+        pytest.param(512, (40, 130, 260), id="below-one-block"),
         pytest.param(64, (130, 250), id="several-blocks"),
     ],
 )
 def test_device_position_free_statistics_share_kernels_across_spike_counts(
-    block, spike_counts, monkeypatch
+    block, spike_counts, by_runs, monkeypatch
 ):
     """Electrodes with different spike counts share one compiled device kernel
     (the dispatch is forced each way, so this holds on a CPU and on an
-    accelerator): spike counts in one padded size below a block, and spike
-    counts of several blocks, which go through block by block. The padding
-    rows leave the counts and masses equal to the host's."""
+    accelerator): spike counts below a block, which pad to a full one
+    whatever power of two they round up to, and spike counts of several
+    blocks, which go through block by block. The padding rows leave the
+    counts and masses equal to the host's."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
-    if block is not None:
-        monkeypatch.setattr(cpm, "_POSITION_FREE_BLOCK", block)
+    monkeypatch.setattr(cpm, "_POSITION_FREE_BLOCK", block)
+    if by_runs:
+        monkeypatch.setattr(cpm, "_POSITION_FREE_ONE_HOT_MOST_CELLS", 0)
 
     marks, mixture = _small_probe_mixture()
     log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(marks))
@@ -1786,7 +1790,9 @@ def test_device_position_free_statistics_share_kernels_across_spike_counts(
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = statistics()
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
-    kernel = cpm._position_free_statistics_block
+    kernel = (
+        cpm._position_free_run_block if by_runs else cpm._position_free_statistics_block
+    )
     kernel.clear_cache()
     device = statistics()
     assert kernel._cache_size() == 1
@@ -1832,6 +1838,51 @@ def test_device_position_free_statistics_sum_by_cell_runs_above_the_threshold(
         mixture, whitened, np.log(12.0), log_background, *spikes, mixture.n_components
     )
     assert calls == [kernel_used] * 5
+    _assert_statistics_match(device, host)
+
+
+@pytest.mark.parametrize("by_runs", [False, True], ids=["one-hot", "cell runs"])
+def test_device_position_free_statistics_take_fewer_rows_with_many_components(
+    by_runs, monkeypatch
+):
+    """Blocks hold fewer rows where a (rows, components, local width) array
+    would exceed ``_POSITION_FREE_ARRAY_BYTES``, padding components included;
+    the sums are the host's."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    marks, mixture = _small_probe_mixture()
+    whitened = mixture.whiten_marks(marks)[:300]
+    log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(whitened))
+    arguments = (
+        mixture,
+        whitened,
+        np.log(12.0),
+        log_background,
+        *_position_free_events(len(whitened)),
+    )
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
+    host = cpm._position_free_statistics(*arguments, mixture.n_components)
+    if by_runs:
+        monkeypatch.setattr(cpm, "_POSITION_FREE_ONE_HOT_MOST_CELLS", 0)
+    n_padded_components = 2 * mixture.n_components
+    # One byte under the array of 128 rows.
+    monkeypatch.setattr(
+        cpm,
+        "_POSITION_FREE_ARRAY_BYTES",
+        8 * 128 * n_padded_components * mixture.local_width - 1,
+    )
+    name = "_position_free_run_block" if by_runs else "_position_free_statistics_block"
+    kernel = getattr(cpm, name)
+    rows = []
+
+    def spy(*args, **kwargs):
+        # The cell runs' kernel takes the sums and the layout before the marks.
+        rows.append(len(args[2 if by_runs else 0]))
+        return kernel(*args, **kwargs)
+
+    monkeypatch.setattr(cpm, name, spy)
+    device = cpm._position_free_statistics_device(*arguments, n_padded_components)
+    assert rows == [64] * 5
     _assert_statistics_match(device, host)
 
 
@@ -5071,9 +5122,9 @@ def _own_rate_map_counts(monkeypatch):
 def test_runs_of_different_component_totals_share_the_compiled_fit(
     device_statistics, one_batch, monkeypatch, em_runs
 ):
-    """On an accelerator (forced on the CPU) every compiled call that takes
-    the rate maps, or an electrode's mixture before EM, is compiled once for
-    all EM runs and electrodes. The runs' rate maps, one per component, are
+    """On an accelerator (forced on the CPU) the compiled calls listed below,
+    which take the rate maps or one electrode's mixture, are each compiled
+    once for all EM runs and electrodes. The runs' rate maps, one per component, are
     padded to one count: here the inner-validation run without the first
     electrode's last cluster fits 13 components and the others 14, all
     padded to 14 (``n_padded_maps``). The electrodes' 9, 3 and 2 components
@@ -5147,14 +5198,95 @@ def test_runs_of_different_component_totals_share_the_compiled_fit(
     )
 
 
+@pytest.mark.parametrize("em_acceleration", [None, "squarem"])
+def test_refit_with_fewer_rate_maps_compiles_nothing(
+    em_acceleration, monkeypatch, em_runs
+):
+    """On an accelerator (forced on the CPU), a refit whose EM runs fit 12 and
+    13 rate maps compiles no program after a fit whose runs have 13 and 14:
+    every run's maps are padded to 14 in every call that takes them, those
+    at SQUAREM's extrapolated parameters included."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+    from non_local_detector.likelihoods import sorted_spikes_glm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda array: True)
+    # A program that an earlier test compiled would otherwise not be counted.
+    jax.clear_caches()
+    extrapolations = []
+    set_parameters = cpm._EMRun.set_parameters
+
+    def recording_set_parameters(self, vector):
+        extrapolations.append(vector)
+        set_parameters(self, vector)
+
+    monkeypatch.setattr(cpm._EMRun, "set_parameters", recording_set_parameters)
+
+    def fit(n_clusters):
+        em_runs.clear()
+        extrapolations.clear()
+        with count_compilations() as compiled:
+            _fit_separated_clusters(
+                n_clusters,
+                n_mark_components=12,
+                em_validation_blocks=2,
+                n_em_iterations=3,
+                em_acceleration=em_acceleration,
+            )
+        # JAX 0.12 also compiles a trivial program per shape of a host array
+        # it uploads, here the fit's returned coefficients.
+        programs = [name for name in compiled if name != "jit(stage)"]
+        return {len(run.coefficients) for run in em_runs}, programs
+
+    assert fit((9, 3, 2))[0] == {13, 14}
+    n_maps, compiled = fit((9, 2, 2))
+    assert n_maps == {12, 13}  # the case: other totals than the first fit's
+    assert bool(extrapolations) == (em_acceleration == "squarem")
+    assert compiled == []
+
+
+def test_rate_maps_are_not_padded_on_the_cpu(monkeypatch, em_runs):
+    """On the CPU every EM run keeps its own number of rate maps, so its
+    float32 sums, and with them the fit, are those of the unpadded arrays."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
+    _fit_separated_clusters((9, 3, 2), n_mark_components=12, em_validation_blocks=2)
+    runs = list(dict.fromkeys(em_runs))
+    n_maps = [len(run.coefficients) for run in runs]
+    assert sorted(n_maps) == [13, 14, 14]
+    assert [run.cell_rates.shape[1] for run in runs] == n_maps
+
+
+def test_padding_rate_maps_have_no_rate_at_extrapolated_parameters(
+    monkeypatch, em_runs
+):
+    """SQUAREM scores the parameter vectors it extrapolates
+    (``set_parameters``): there too the padding maps have rate 0 and the
+    penalized log likelihood is the unpadded run's."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    monkeypatch.setattr(cpm, "padded_tile_count", lambda n: -(-n // 8) * 8 + 8)
+    _fit_separated_clusters((9, 3, 2), n_mark_components=12)
+    run = em_runs[-1]
+    n_maps = len(run.coefficients)
+    vector = 0.99 * run.parameters()  # a new vector, as an extrapolation gives
+    padded = run._e_step_at(vector)
+    rates = np.asarray(run.cell_rates)
+    assert rates.shape[1] == run.n_padded_maps == 24 > n_maps
+    np.testing.assert_array_equal(rates[:, n_maps:], 0.0)
+
+    run.n_padded_maps = n_maps
+    own = run._e_step_at(vector.copy())
+    assert run.cell_rates.shape[1] == n_maps
+    np.testing.assert_allclose(padded, own, **FLOAT32_RELATIVE)
+
+
 @pytest.mark.parametrize(
     "options",
-    [
-        {},
-        {"em_acceleration": "squarem"},
-        {"em_validation_blocks": 0},
-    ],
-    ids=["ridge", "squarem", "no validation"],
+    [{}, {"em_validation_blocks": 0}],
+    ids=["ridge", "no validation"],
 )
 @pytest.mark.parametrize(
     "device_statistics", [False, True], ids=["host statistics", "device statistics"]
@@ -5169,10 +5301,10 @@ def test_padding_rate_maps_change_nothing(
     """The padding maps that give the EM runs one count of rate maps are no
     part of the fit: they have rate 0, so the expected count and with it the
     training and validation log likelihoods are those of the maps alone, as
-    are the coefficients, their penalty, the parameter vector SQUAREM
-    extrapolates and the rate caps. Against
-    the fit of unpadded runs, to float32 rounding (a sum over more maps
-    rounds differently); the rate maps are compared at their optima."""
+    are the coefficients, their penalty, the parameter vector and the rate
+    caps. Against the fit of unpadded runs, to float32 rounding (a sum over
+    more maps rounds differently); the rate maps are compared at their
+    optima."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)

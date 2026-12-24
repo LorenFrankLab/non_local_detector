@@ -924,7 +924,7 @@ class TestBatchedPoissonRegression:
             n_fitted_cells=n_cells,
         )
         assert padded.shape == own.shape
-        # A sum over more rows can round differently on some CPUs.
+        # Summing more cells in one call can round differently on some CPUs.
         if case == "warm":  # one step, so no optimum to compare at
             np.testing.assert_allclose(
                 padded, own, rtol=0, atol=NEWTON_STOP_COEFFICIENT_ATOL
@@ -948,6 +948,64 @@ class TestBatchedPoissonRegression:
         for message, words in zip(messages, expected, strict=True):
             assert words in message
             assert f"of {n_cells} cells" in message
+
+    def test_padding_rows_without_exposure_give_no_maps(self, problem):
+        """Without exposure the fit returns the cells at the rate floor, and
+        no row for the padding."""
+        design_matrix, spikes, _ = problem
+        padded = sorted_spikes_glm._fit_poisson_regressions(
+            design_matrix,
+            np.zeros((len(spikes) + 2, len(design_matrix))),
+            np.zeros(len(design_matrix)),
+            1e-3,
+            penalty_matrix=None,
+            rate_floor=EPS,
+            initial_coefficients=None,
+            max_steps=None,
+            warn_on_nonconvergence=True,
+            n_fitted_cells=len(spikes),
+        )
+        expected = np.zeros((len(spikes), design_matrix.shape[1]))
+        expected[:, 0] = np.log(EPS)
+        np.testing.assert_array_equal(padded, expected.astype(padded.dtype))
+
+    def test_padded_fits_of_different_cell_counts_share_the_compiled_solve(
+        self, monkeypatch
+    ):
+        """Fits of 7 and 9 cells, padded to 10 rows, share every compiled call.
+
+        The device solve (forced on the CPU) takes chunks of a power of two
+        that follows the padded count: the cells' own counts would give 8 and
+        16.
+        """
+        monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda _: True)
+        kernels = (
+            sorted_spikes_glm._poisson_regression_sums,
+            sorted_spikes_glm._poisson_hessian_sums,
+            sorted_spikes_glm._poisson_data_change_sums,
+            sorted_spikes_glm._newton_directions_float64,
+        )
+        for kernel in kernels:
+            kernel.clear_cache()
+        rng = np.random.default_rng(0)
+        design_matrix = np.column_stack([np.ones(200), rng.normal(size=(200, 2))])
+        for n_cells in (7, 9):
+            counts = np.zeros((10, 200))
+            counts[:n_cells] = rng.poisson(2.0, (n_cells, 200))
+            fitted = sorted_spikes_glm._fit_poisson_regressions(
+                design_matrix,
+                counts,
+                np.ones(200),
+                1e-3,
+                penalty_matrix=None,
+                rate_floor=EPS,
+                initial_coefficients=None,
+                max_steps=None,
+                warn_on_nonconvergence=True,
+                n_fitted_cells=n_cells,
+            )
+            assert fitted.shape == (n_cells, 3)
+        assert [kernel._cache_size() for kernel in kernels] == [1] * len(kernels)
 
     @pytest.fixture
     def device_newton_chunks(self, monkeypatch):
