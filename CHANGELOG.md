@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - RS58 (11 shanks of 26-32 channels, 1.0 million): 36.2 / 26.1 → 24.8 / 14.4 s.
   - hc3_269 (12 shanks of 4-8 channels, 1.1 million): 20.9 / 10.3 → 15.8 / 6.5 s.
   - wilbur (12 tetrodes, 0.24 million): 14.2 / 8.3 → 13.7 / 8.0 s, within the spread between rounds.
-- Memory: device peaks are unchanged. On these recordings the host's peak is up to 0.25 GB higher in a refit and up to 0.2 GB higher in a predict in the same process: each running k-means holds a copy of its electrode's spikes, and a second one if zero weights drop some of them.
+- Memory: device peaks are unchanged. On these recordings the host's peak is up to 0.25 GB higher in a refit and up to 0.2 GB higher in a predict in the same process: each running k-means holds a copy of its electrode's spikes, and a second one if zero weights drop some of them, and the allocator keeps some of the memory the threads freed (it does not grow with further fits).
 - CPU: fits are no slower, with 96 or 8 cores, for 64 simulated tetrodes, one electrode, or hc3_269.
 
 ### Track graphs: arms that touch in the 1-D layout need a gap
