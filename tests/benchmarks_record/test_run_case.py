@@ -793,7 +793,7 @@ def test_position_error_on_a_branched_track_is_along_the_track():
     environment = non_local_detector.Environment(
         track_graph=graph,
         edge_order=[(0, 1), (1, 2), (1, 3)],
-        edge_spacing=0.0,
+        edge_spacing=[0.0, 2.0],
         place_bin_size=2.0,
     ).fit_place_grid()
     edges = recordings.time_edges(recording.position_time)
