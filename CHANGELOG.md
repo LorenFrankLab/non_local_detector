@@ -23,6 +23,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Numerics: CPU results are unchanged. EM fits of `sorted_spikes_kde`, `sorted_spikes_diffusion`, `sorted_spikes_mrf` and `clusterless_kde` detectors are bit-identical to before in float32 and float64 on JAX 0.9.0 and 0.12.1, and the M-step's compiled CPU program is the same. GPU fits change by rounding.
 - Speed (one A100, JAX 0.9.0): warm EM fits and device peak memory are unchanged. A first fit compiles the M-step's counts kernel about 0.1-0.45 s longer per row-block shape (`em/clusterless_kde`, 567k bins: median 83.6 s against 81.8 s). The Local likelihood's ordered sum costs more as the population grows: 6.0 ms against 1.7 ms for a 10,432-row block of 400 neurons, with float32 rounding of 1.4e-6 against 2.3e-7 relative.
 
+### Probe mixture: EM runs and electrodes of different sizes share the compiled fit on an accelerator
+
+- **Changed:** on an accelerator, a `clusterless_probe_mixture` fit compiled the same programs again for arrays of slightly different sizes. They now take one size:
+  - The rate maps, one per mark component. The inner-validation runs and the full run fit different numbers of components, so the rate-map fit's sums and solve, the expected count, the log rates and the join of the position-cell counts were compiled once per run, and again in each refit on other spikes. Each run's maps are padded to those of the run with the most, rounded up to one of four sizes per octave (at most 25% more). The padding maps have no counts and rate 0. They are left out of the coefficients, the penalized log likelihood, the smoothness prior's selection, the rate caps, SQUAREM's parameters and the warnings.
+  - The starting statistics (iteration 0) and the marks' stationarity check. Their kernels were compiled once per electrode component count and block size, 20 times on 12 tetrodes. They now take full blocks and as many components as any electrode's mixture can have: `n_mark_components`, or the most tiles of any shank if that is more.
+  - `fit_prepared_rate_maps` takes `n_maps`, the number of leading rows of its counts that are maps; the rows after them are padding.
+- Numerics: CPU fits are bit-identical to before, warnings included (20 simulated cases, JAX 0.9.0 and 0.12.1). On the GPU, decoding five whole recordings with the refitted models changes the log likelihood by up to 0.24 nats of 5.5e8 (gio053), 0.012 of 4.6e6 (wilbur) and 0.006 on the others. Two runs of main differ by up to 0.23 on gio053 and 0.0057 on the others.
+- Speed (one A100 80GB, JAX 0.9.0, main and this change alternating, two rounds; the first fit, then a refit on another fold in the same process), with the programs each compiled:
+  - wilbur (12 tetrodes): 72.5-73.8 → 29.6-31.7 s (203 → 39 programs), refit 51.2-57.2 → 27.2-28.0 s (121 → 20).
+  - hc3_269 (12 shanks of 4-8 channels): 81.7-99.8 → 53.6-55.6 s (162 → 52), refit 33.2-46.8 → 22.0-28.8 s (65 → 2).
+  - hc3_468 (12 shanks of 8 channels): 84.3-85.5 → 67.6-68.0 s (130 → 40), refit 59.3-75.0 → 45.8-46.2 s (90 → 0).
+  - RS58 (11 shanks of 26-32 channels): 56.0-56.1 → 52.8-54.1 s (72 → 40); its refit (31 s) is unchanged.
+  - gio053 (10 shanks of 31-32 channels): 78.1-79.2 → 77.5-79.2 s (39 → 39), refit 61.4 → 58.1-58.8 s (17 → 1).
+- Memory: the fits' device peaks on these recordings are unchanged. A synthetic 100 cm open field with 41,677 position cells and 16 tetrodes peaked at 2.08 GB against 1.88 GB (first fit 220 → 162 s, refit 92 → 71 s).
+
 ### Probe mixture: one training E-step call per electrode batch on an accelerator
 
 - **Changed:** on an accelerator, where the mark M-step needs only sums over the spikes, the probe mixture's training E-step ran one compiled call per electrode, scoring one 4,096-spike block per loop iteration, and took the M-step's float64 sums in passes of their own. It now runs one call per batch of electrodes whose mixtures share a shape (`_batch_e_step_statistics`):
