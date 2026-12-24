@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - hc3_468 (12 shanks of 8 channels): 84.3-85.5 → 67.6-68.0 s (130 → 40), refit 59.3-75.0 → 45.8-46.2 s (90 → 0).
   - RS58 (11 shanks of 26-32 channels): 56.0-56.1 → 52.8-54.1 s (72 → 40); its refit (31 s) is unchanged.
   - gio053 (one probe shank in 10 groups of 31-32 channels): 78.1-79.2 → 77.5-79.2 s (39 → 39), refit 61.4 → 58.1-58.8 s (17 → 1).
-- Memory: the fits' device peaks on these recordings are unchanged. A synthetic 100 cm open field with 41,677 position cells and 16 tetrodes peaked at 2.08 GB against 1.88 GB (first fit 220 → 162 s, refit 92 → 71 s).
+- Memory: the fits' device peaks on these recordings are unchanged. A synthetic 100 cm open field with 41,677 position cells and 16 tetrodes peaked at 2.08 GB against 1.88 GB (first fit 220 → 162 s, refit 92 → 71 s). Fits of few spikes on many channels can peak higher too: 0.54 GB against 0.24 GB for 4 electrodes of 500 spikes on 32 channels.
 
 ### Probe mixture: one training E-step call per electrode batch on an accelerator
 
