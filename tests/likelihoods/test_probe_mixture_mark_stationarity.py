@@ -502,26 +502,12 @@ def test_device_distances_share_a_kernel_and_bound_its_rows(monkeypatch):
     """The device scores electrodes of any spike count in full blocks, so 40,
     130 and 260 spikes compile one kernel. Blocks hold fewer rows where a
     (rows, components, local width) array would exceed
-    ``_POSITION_FREE_ARRAY_BYTES``; the distances are the host's."""
+    ``_POSITION_FREE_ARRAY_BYTES``; padding rows leave the distances as they are."""
     cpm = clusterless_probe_mixture
     rng = np.random.default_rng(0)
-    n_channels, n_padded_components = 4, 6
-    support = np.tile(np.arange(n_channels, dtype=np.int32), (2, 1))
-    mixture = ProbeMarkMixture(
-        weights=np.array([0.3, 0.7]),
-        means=rng.normal(0.0, 10.0, support.shape),
-        basis=np.tile(np.eye(n_channels), (2, 1, 1)),
-        basis_variances=rng.uniform(1.0, 4.0, support.shape),
-        support_indices=support,
-        support_mask=np.ones(support.shape, dtype=bool),
-        noise_variance=np.ones(n_channels),
-        background_mean=np.zeros(n_channels),
-        noise_whitener=None,
-        log_det_whitener=0.0,
-        contact_positions=None,
-        component_peak_channels=support[:, 0],
-    )
-    marks = rng.normal(0.0, 10.0, (260, n_channels))
+    mixture, n_padded_components = _unit_gaussian_mixture(), 6
+    d2 = rng.uniform(0.0, 10.0, 260)
+    marks = _marks_at_distances(rng, d2)
     kernel = cpm._best_component_distance_block
     rows = []
 
@@ -535,7 +521,7 @@ def test_device_distances_share_a_kernel_and_bound_its_rows(monkeypatch):
     monkeypatch.setattr(
         cpm,
         "_POSITION_FREE_ARRAY_BYTES",
-        8 * 256 * n_padded_components * n_channels - 1,
+        8 * 256 * n_padded_components * mixture.local_width - 1,
     )
     kernel.clear_cache()
     for n in (40, 130, 260):
@@ -543,7 +529,7 @@ def test_device_distances_share_a_kernel_and_bound_its_rows(monkeypatch):
             _best_component_distance_device(
                 mixture, marks[:n], n_padded_components=n_padded_components
             ),
-            _best_component_distance(mixture, marks[:n]),
+            d2[:n],
             **FLOAT64_RELATIVE,
         )
     assert rows == [128] * (1 + 2 + 3)
