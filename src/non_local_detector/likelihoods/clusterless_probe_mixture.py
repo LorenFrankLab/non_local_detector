@@ -4345,9 +4345,9 @@ def _electrode_e_step(
     return log_likelihood, jnp.sum(n_unscorable), resp_left, resp_right
 
 
-@partial(jax.jit, static_argnames=("n_components",))
+@jax.jit
 def _device_count_matrix(
-    cell_counts: tuple[jax.Array, ...], n_components: tuple[int, ...]
+    cell_counts: tuple[jax.Array, ...], columns: jax.Array | np.ndarray
 ) -> jax.Array:
     """Join the electrodes' position-cell counts on the device, one row per rate map.
 
@@ -4357,18 +4357,33 @@ def _device_count_matrix(
     ----------
     cell_counts : tuple of jax.Array, shape (n_cells, n_padded_components)
         Each electrode's float64 counts (``_batch_e_step_statistics``).
-    n_components : tuple of int
-        Each electrode's own component count; its later columns are padding.
+    columns : jax.Array or np.ndarray of int, shape (n_rate_maps,)
+        Each rate map's column among the electrodes' columns, one electrode's
+        after another; for a padding map, any column past the last.
 
     Returns
     -------
     counts : jax.Array, shape (n_rate_maps, n_cells)
-        float64 counts of every rate map, the electrodes' in order.
+        float64 counts of every rate map; 0 for the padding maps.
     """
-    return jnp.concatenate(
-        [counts[:, :n].T for counts, n in zip(cell_counts, n_components, strict=True)],
-        axis=0,
-    )
+    joined = jnp.concatenate(cell_counts, axis=1)
+    return joined.at[:, columns].get(mode="fill", fill_value=0).T
+
+
+@jax.jit
+def _without_padding_rates(cell_rates: jax.Array, n_maps: int | jax.Array) -> jax.Array:
+    """Set the rates of the padding maps, those from ``n_maps`` on, to 0.
+
+    They then add nothing to the expected count (``_expected_count``).
+
+    Parameters
+    ----------
+    cell_rates : jax.Array, shape (n_cells, n_padded_maps)
+        Rates in Hz.
+    n_maps : int or jax.Array, shape ()
+        Number of rate maps that are not padding.
+    """
+    return jnp.where(jnp.arange(cell_rates.shape[1]) < n_maps, cell_rates, 0)
 
 
 class _ElectrodeStatistics(NamedTuple):
@@ -4735,6 +4750,10 @@ class _EMRun:
         # position-free statistics, the stationarity check) pad its mixture
         # to, one count for every electrode and run (``_fit_initial_mixtures``)
         self.n_padded_components: int
+        # Rate maps the device arrays are padded to, the runs' most on an
+        # accelerator, so the runs share the compiled calls that take them;
+        # this run's own count on the CPU (``_fit_initial_mixtures``)
+        self.n_padded_maps: int
         # E-step blocks of each electrode whose spikes fill more than one,
         # shared by the runs on an accelerator (``_fit_initial_mixtures``)
         self.training_blocks: int
@@ -5112,7 +5131,7 @@ class _EMRun:
         selection = rate_map_prior.select_log_rate_prior(
             self.prepared,
             self._environment,
-            np.asarray(self._cell_count_matrix(statistics)),
+            np.asarray(self._cell_count_matrix(statistics))[: self._n_maps],
             cast(float, self._reml_prior_std),
         )
         if selection is None:
@@ -5151,27 +5170,42 @@ class _EMRun:
             responsibilities=responsibilities,
         )
 
+    @property
+    def _n_maps(self) -> int:
+        """Rate maps of the fitted electrodes, one per component, without padding."""
+        return sum(template.n_components for template in self._templates)
+
     def _cell_count_matrix(
         self, statistics: list[_ElectrodeStatistics]
     ) -> np.ndarray | jax.Array:
-        """float64 position-cell counts of every rate map, (n_rate_maps, n_cells).
+        """float64 position-cell counts of every rate map, (n_padded_maps, n_cells).
 
-        On the device where the E-step left the counts there, so they reach
-        the rate-map fit without a read-back; NumPy otherwise.
+        The padding maps, after the electrodes', have no counts. On the
+        device where the E-step left the counts there, so they reach the
+        rate-map fit without a read-back; NumPy otherwise.
         """
         counts = [stats.cell_counts for stats in statistics]
         n_components = tuple(template.n_components for template in self._templates)
         if isinstance(counts[0], jax.Array):
+            is_map = np.concatenate(
+                [
+                    np.arange(c.shape[1]) < n
+                    for c, n in zip(counts, n_components, strict=True)
+                ]
+            )
+            columns = np.full(self.n_padded_maps, is_map.size, dtype=np.int32)
+            columns[: sum(n_components)] = np.flatnonzero(is_map)
             with _float64_context():
-                return cast(
-                    jax.Array, _device_count_matrix(tuple(counts), n_components)
-                )
-        return np.concatenate(
-            [
-                np.asarray(c[:, :n], dtype=np.float64).T
-                for c, n in zip(counts, n_components, strict=True)
-            ],
-            axis=0,
+                return cast(jax.Array, _device_count_matrix(tuple(counts), columns))
+        return pad_rows(
+            np.concatenate(
+                [
+                    np.asarray(c[:, :n], dtype=np.float64).T
+                    for c, n in zip(counts, n_components, strict=True)
+                ],
+                axis=0,
+            ),
+            self.n_padded_maps,
         )
 
     def component_mass(self, fit_idx: int) -> np.ndarray:
@@ -5179,10 +5213,9 @@ class _EMRun:
 
         From the last E-step.
         """
-        mass = self._e_step_statistics[fit_idx].mass
-        return np.asarray(
-            mass[: self._templates[fit_idx].n_components], dtype=np.float64
-        )
+        # Sliced on the host: a slice of a device array compiles per length.
+        mass = np.asarray(self._e_step_statistics[fit_idx].mass, dtype=np.float64)
+        return mass[: self._templates[fit_idx].n_components]
 
     def _fit_rate_maps(
         self,
@@ -5206,25 +5239,40 @@ class _EMRun:
             initial_coefficients=init_coef,
             max_steps=max_steps,
             warn_on_nonconvergence=warn,
+            n_maps=self._n_maps,
         )
         self.coefficients = np.asarray(coef)
-        # Stay on the device: the E-step reads them there.
-        self.cell_rates = glm_rates(self.prepared.emission_design_matrix, coef)
+        self._update_cell_rates()
+
+    def _padded_rates(self, design: jax.Array) -> jax.Array:
+        """float32 rates at ``design``'s rows, (n_rows, n_padded_maps), on the device."""
+        coefficients = pad_rows(self.coefficients, self.n_padded_maps)
+        return cast(jax.Array, glm_rates(design, jnp.asarray(coefficients)))
+
+    def _update_cell_rates(self) -> None:
+        """Set the rates at the position cells from ``coefficients``.
+
+        They stay on the device, where the E-step reads them. The padding
+        maps' are 0.
+        """
+        rates = self._padded_rates(self.prepared.emission_design_matrix)
+        n_maps = len(self.coefficients)
+        if self.n_padded_maps > n_maps:
+            rates = _without_padding_rates(rates, n_maps)
+        self.cell_rates = rates
 
     def interior_rates(self) -> np.ndarray:
         """float32 rates of the rate maps at the interior bins, (n_interior_bins, n_rate_maps)."""
         if not self.fitted_indices:
             n_bins = int(self.prepared.emission_predict_matrix.shape[0])
             return np.zeros((n_bins, 0), dtype=np.float32)
-        return np.asarray(
-            glm_rates(
-                self.prepared.emission_predict_matrix, jnp.asarray(self.coefficients)
-            )
-        )
+        rates = self._padded_rates(self.prepared.emission_predict_matrix)
+        return np.asarray(rates)[:, : len(self.coefficients)]
 
     def rate_caps(self) -> np.ndarray:
         """Each rate map's largest rate over this run's training positions, in Hz."""
-        return training_rate_caps(self.cell_rates, self.prepared.cell_weight)
+        caps = training_rate_caps(self.cell_rates, self.prepared.cell_weight)
+        return caps[: len(self.coefficients)]
 
     def converge_rate_maps(self) -> None:
         """Solve the rate maps to full GLM convergence at the last E-step's statistics."""
@@ -5321,7 +5369,8 @@ class _EMRun:
         # trained on, so the held-out score is of the clamped maps: a map's
         # extrapolation above that at cells only the held-out block visits
         # does not count for or against an iteration.
-        val_rates = capped_rates(jnp.asarray(self.cell_rates), self.rate_caps())
+        rates = jnp.asarray(self.cell_rates)
+        val_rates = capped_rates(rates, pad_rows(self.rate_caps(), rates.shape[1]))
         with _float64_context():
             outputs = [
                 None
@@ -5589,8 +5638,7 @@ class _EMRun:
             coefficients = coefficients.astype(self.coefficients.dtype)
         self.fitted = fitted
         self.coefficients = coefficients
-        coef = jnp.asarray(coefficients)
-        self.cell_rates = glm_rates(self.prepared.emission_design_matrix, coef)
+        self._update_cell_rates()
         self._current_vector = vector
         self._e_step_result = None
 
@@ -5763,8 +5811,12 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     Each run then holds its electrodes' fits (``initial``) in place of the
     spikes it collected, the runs' shared ``training_blocks``: the E-step
     blocks of the runs' largest electrode, rounded up to a power of two,
-    and their shared ``batch_shapes`` (``_shared_batch_shapes``).
+    their shared ``batch_shapes`` (``_shared_batch_shapes``), and
+    ``n_padded_maps``: on an accelerator the rate maps of the run that has
+    the most, rounded up to a tile count (``padded_tile_count``) so that
+    refits on other folds share it too.
     """
+    on_accelerator = _default_device_is_accelerator()
     tasks = [(run, entry) for run in runs for entry in run.collected]
     task_runs = [run for run, _ in tasks]
     entries = [entry for _, entry in tasks]
@@ -5785,9 +5837,7 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
         task_runs,
         entries,
         tiled,
-        max_workers=(
-            _ACCELERATOR_INITIAL_FITS if _default_device_is_accelerator() else None
-        ),
+        max_workers=_ACCELERATOR_INITIAL_FITS if on_accelerator else None,
     )
     largest = max((len(fit.marks_whitened) for fit in initial), default=0)
     first = 0
@@ -5797,8 +5847,12 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
         run.collected = []
         run.training_blocks = padded_repair_count(-(-largest // _E_STEP_BLOCK))
     batch_shapes = _shared_batch_shapes(runs)
-    for run in runs:
+    n_maps = [sum(fit.mixture.n_components for fit in run.initial) for run in runs]
+    for run, own_maps in zip(runs, n_maps, strict=True):
         run.batch_shapes = batch_shapes
+        run.n_padded_maps = (
+            padded_tile_count(max(n_maps)) if on_accelerator else own_maps
+        )
 
 
 class _BatchShape(NamedTuple):
