@@ -447,7 +447,7 @@ def test_fit_converges_whatever_order_float32_sums_the_rows(
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             fitted = np.asarray(
-                solve(
+                fit_poisson_regressions(
                     design_matrix[order],
                     spikes[:, order],
                     weights[order],
@@ -866,17 +866,17 @@ class TestBatchedPoissonRegression:
 
     @pytest.mark.parametrize("on_device", [False, True], ids=["host", "device"])
     @pytest.mark.parametrize("case", ["cold", "warm", "singular"])
-    def test_padding_rows_of_the_counts_are_no_cells(
+    def test_cells_without_spikes_stay_at_the_floor_and_change_no_other(
         self, problem, monkeypatch, case, on_device
     ):
-        """Zero rows after the cells' counts, which give fits of different
-        numbers of cells one compiled shape, leave the fit of the cells and
-        its warnings (their number of cells and indices) as without them, to
-        the rounding of the float32 sums: from a cold start; after one step
-        from a warm start that resets a cell stuck at the rate floor and
-        stops unconverged; and with singular Newton systems, solved by least
-        squares. With the counts and the solves on the device (forced on the
-        CPU) or on the host.
+        """The probe mixture pads its rate maps with rows without spikes, so
+        that fits of different numbers of maps share compiled calls. Such rows
+        start and stay at the rate floor, and leave the other cells' fit, to
+        the rounding of the float32 sums, and the cells its warnings name: from
+        a cold start; after one step from a warm start that resets a cell
+        stuck at the floor and stops unconverged; and with singular Newton
+        systems, solved by least squares. With the counts and the solves on
+        the device (forced on the CPU) or on the host.
         """
         design_matrix, spikes, weights = problem
         n_cells = len(spikes)
@@ -886,16 +886,20 @@ class TestBatchedPoissonRegression:
             design_matrix = np.column_stack(
                 [design_matrix, np.where(weights == 0.0, 1.0, 0.0)]
             )
-        options = {}
+        floor = np.zeros((n_cells + 5, design_matrix.shape[1]))
+        floor[:, 0] = np.log(EPS)
+        warm = max_steps = None
         if case == "warm":
-            warm = np.zeros((n_cells, design_matrix.shape[1]))
-            warm[2, 0] = np.log(EPS)  # at the floor: the clipped gradient is zero
-            options = {"initial_coefficients": warm, "max_steps": 1}
+            warm = floor.copy()
+            warm[:n_cells, 0] = 0.0
+            warm[2, 0] = np.log(EPS)  # the clipped gradient is zero there
+            max_steps = 1
         monkeypatch.setattr(
             sorted_spikes_glm, "_solves_on_device", lambda array: on_device
         )
 
-        def fit(counts, **kwargs):
+        def fit(counts):
+            initial = None if warm is None else warm[: len(counts)]
             if on_device:
                 with sorted_spikes_glm._float64_context():
                     counts = jnp.asarray(counts, dtype=jnp.float64)
@@ -908,10 +912,9 @@ class TestBatchedPoissonRegression:
                     l2_penalty,
                     penalty_matrix=None,
                     rate_floor=EPS,
-                    initial_coefficients=options.get("initial_coefficients"),
-                    max_steps=options.get("max_steps"),
+                    initial_coefficients=initial,
+                    max_steps=max_steps,
                     warn_on_nonconvergence=True,
-                    **kwargs,
                 )
             # Without the gradient norm, which rounding changes.
             return np.asarray(coefficients), [
@@ -919,11 +922,11 @@ class TestBatchedPoissonRegression:
             ]
 
         own, own_messages = fit(spikes)
-        padded, messages = fit(
-            np.concatenate([spikes, np.zeros((5, spikes.shape[1]))]),
-            n_fitted_cells=n_cells,
+        padded, messages = fit(np.concatenate([spikes, np.zeros((5, spikes.shape[1]))]))
+        np.testing.assert_array_equal(
+            padded[n_cells:], floor[n_cells:].astype(padded.dtype)
         )
-        assert padded.shape == own.shape
+        padded = padded[:n_cells]
         # Summing more cells in one call can round differently on some CPUs.
         if case == "warm":  # one step, so no optimum to compare at
             np.testing.assert_allclose(
@@ -942,70 +945,13 @@ class TestBatchedPoissonRegression:
                 if case == "singular"
                 else NEWTON_STOP_OBJECTIVE_ATOL,
             )
-        assert messages == own_messages
-        expected = {"cold": [], "warm": ["converged"], "singular": ["singular"]}[case]
-        assert len(messages) == len(expected)
-        for message, words in zip(messages, expected, strict=True):
-            assert words in message
-            assert f"of {n_cells} cells" in message
-
-    def test_padding_rows_without_exposure_give_no_maps(self, problem):
-        """Without exposure the fit returns the cells at the rate floor, and
-        no row for the padding."""
-        design_matrix, spikes, _ = problem
-        padded = sorted_spikes_glm._fit_poisson_regressions(
-            design_matrix,
-            np.zeros((len(spikes) + 2, len(design_matrix))),
-            np.zeros(len(design_matrix)),
-            1e-3,
-            penalty_matrix=None,
-            rate_floor=EPS,
-            initial_coefficients=None,
-            max_steps=None,
-            warn_on_nonconvergence=True,
-            n_fitted_cells=len(spikes),
-        )
-        expected = np.zeros((len(spikes), design_matrix.shape[1]))
-        expected[:, 0] = np.log(EPS)
-        np.testing.assert_array_equal(padded, expected.astype(padded.dtype))
-
-    def test_padded_fits_of_different_cell_counts_share_the_compiled_solve(
-        self, monkeypatch
-    ):
-        """Fits of 7 and 9 cells, padded to 10 rows, share every compiled call.
-
-        The device solve (forced on the CPU) takes chunks of a power of two
-        that follows the padded count: the cells' own counts would give 8 and
-        16.
-        """
-        monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda _: True)
-        kernels = (
-            sorted_spikes_glm._poisson_regression_sums,
-            sorted_spikes_glm._poisson_hessian_sums,
-            sorted_spikes_glm._poisson_data_change_sums,
-            sorted_spikes_glm._newton_directions_float64,
-        )
-        for kernel in kernels:
-            kernel.clear_cache()
-        rng = np.random.default_rng(0)
-        design_matrix = np.column_stack([np.ones(200), rng.normal(size=(200, 2))])
-        for n_cells in (7, 9):
-            counts = np.zeros((10, 200))
-            counts[:n_cells] = rng.poisson(2.0, (n_cells, 200))
-            fitted = sorted_spikes_glm._fit_poisson_regressions(
-                design_matrix,
-                counts,
-                np.ones(200),
-                1e-3,
-                penalty_matrix=None,
-                rate_floor=EPS,
-                initial_coefficients=None,
-                max_steps=None,
-                warn_on_nonconvergence=True,
-                n_fitted_cells=n_cells,
-            )
-            assert fitted.shape == (n_cells, 3)
-        assert [kernel._cache_size() for kernel in kernels] == [1] * len(kernels)
+        words = {"cold": [], "warm": ["converged"], "singular": ["singular"]}[case]
+        assert len(messages) == len(words)
+        assert all(word in m for word, m in zip(words, messages, strict=True))
+        assert messages == [
+            m.replace(f"of {n_cells} cells", f"of {n_cells + 5} cells")
+            for m in own_messages
+        ]
 
     @pytest.fixture
     def device_newton_chunks(self, monkeypatch):

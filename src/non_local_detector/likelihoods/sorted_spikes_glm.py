@@ -2054,7 +2054,6 @@ def _fit_poisson_regressions(
     initial_coefficients: np.ndarray | jax.Array | None,
     max_steps: int | None,
     warn_on_nonconvergence: bool,
-    n_fitted_cells: int | None = None,
 ) -> jax.Array:
     """Fit as ``fit_poisson_regressions``, with ``penalty_matrix`` already checked.
 
@@ -2063,13 +2062,6 @@ def _fit_poisson_regressions(
     it once. ``spikes`` given as a JAX array stays on its device: it is
     rounded to float32 and each cell's float64 total is summed there. See
     ``fit_poisson_regressions`` for the arguments and result.
-
-    With ``n_fitted_cells``, only the first ``n_fitted_cells`` rows of
-    ``spikes`` are cells: ``initial_coefficients``, the result and the
-    warnings are of them alone. The rows after them are padding that lets
-    fits of different numbers of cells share compiled calls. They must have
-    no spikes: their cold start, at the rate floor, is then their fit, and
-    no step is taken from it.
     """
     design_matrix = np.asarray(design_matrix, dtype=np.float32)
     if isinstance(spikes, jax.Array):
@@ -2083,8 +2075,6 @@ def _fit_poisson_regressions(
         spike_sum = spikes.sum(axis=1, dtype=np.float64)
     weights = np.asarray(weights, dtype=np.float32)
     n_cells = spikes.shape[0]
-    if n_fitted_cells is None:
-        n_fitted_cells = n_cells
     n_coefficients = design_matrix.shape[1]
     penalty_mat = penalty_matrix
 
@@ -2096,8 +2086,8 @@ def _fit_poisson_regressions(
     total_exposure = float(np.sum(weights, dtype=np.float64))
     # Nothing to fit: no exposure, or no cell (a prepared basis keeps its
     # exposure when no rate map is fit on it).
-    if total_exposure <= 0.0 or n_fitted_cells == 0:
-        coefficients = np.zeros((n_fitted_cells, n_coefficients))
+    if total_exposure <= 0.0 or n_cells == 0:
+        coefficients = np.zeros((n_cells, n_coefficients))
         coefficients[:, 0] = np.log(rate_floor)
         return jnp.asarray(coefficients)
     weight_sum = max(total_exposure, EPS)
@@ -2110,18 +2100,17 @@ def _fit_poisson_regressions(
         coefficients = cold_coefficients
     else:
         init = np.asarray(initial_coefficients, dtype=np.float64)
-        if init.shape != (n_fitted_cells, n_coefficients):
+        if init.shape != (n_cells, n_coefficients):
             msg = "initial_coefficients shape does not match (n_cells, n_coefficients)"
             raise ValidationError(
                 msg,
-                expected=f"shape {(n_fitted_cells, n_coefficients)}",
+                expected=f"shape {(n_cells, n_coefficients)}",
                 got=f"shape {init.shape}",
             )
         if not np.all(np.isfinite(init)):
             msg = "initial_coefficients must contain only finite values"
             raise ValidationError(msg)
-        coefficients = cold_coefficients.copy()
-        coefficients[:n_fitted_cells] = init.astype(np.float32)
+        coefficients = init.astype(np.float32).astype(np.float64)
 
     design, counts, exposure, block_rows = _row_blocks(design_matrix, spikes, weights)
     cells_per_chunk, hessian_rows = _hessian_layout(n_cells, *design.shape)
@@ -2443,7 +2432,7 @@ def _fit_poisson_regressions(
         cells = sorted(singular_cells)
         warnings.warn(
             f"GLM Poisson regression had a singular Newton system for "
-            f"{len(cells)} of {n_fitted_cells} cells (indices {cells[:20]}), so those "
+            f"{len(cells)} of {n_cells} cells (indices {cells[:20]}), so those "
             f"steps used least squares. Some coefficients are then not "
             f"identified by the data, e.g. a basis function without weighted "
             f"exposure when l2_penalty is 0; least squares leaves those "
@@ -2470,7 +2459,7 @@ def _fit_poisson_regressions(
         )
         warnings.warn(
             f"GLM Poisson regression may not have converged for "
-            f"{int(unconverged.sum())} of {n_fitted_cells} cells (indices "
+            f"{int(unconverged.sum())} of {n_cells} cells (indices "
             f"{np.flatnonzero(unconverged)[:20].tolist()}): largest final "
             f"gradient inf-norm {worst:.3e} vs tolerance "
             f"{GLM_CONVERGENCE_GRAD_TOL:.1e} (a non-finite gradient or loss means "
@@ -2479,7 +2468,7 @@ def _fit_poisson_regressions(
             stacklevel=user_stacklevel(),
         )
 
-    return jnp.asarray(coefficients[:n_fitted_cells])
+    return jnp.asarray(coefficients)
 
 
 def fit_poisson_regression(
@@ -2880,7 +2869,6 @@ def fit_prepared_rate_maps(
     initial_coefficients: np.ndarray | jax.Array | None = None,
     max_steps: int | None = None,
     warn_on_nonconvergence: bool = True,
-    n_maps: int | None = None,
 ) -> jax.Array:
     """Fit penalized Poisson GLM rate maps on a cached ``PreparedRateMapBasis``.
 
@@ -2888,20 +2876,16 @@ def fit_prepared_rate_maps(
     ----------
     prepared : PreparedRateMapBasis
         Basis and position-cell exposure returned by :func:`prepare_rate_map_basis`.
-    cell_event_counts : np.ndarray or jax.Array, shape (n_padded_maps, n_position_cells)
-        Weighted soft event counts summed into each position cell, one row
-        per map. A JAX array is not read back: the fit rounds it to float32
-        and sums each map's total on its device.
+    cell_event_counts : np.ndarray or jax.Array, shape (n_maps, n_position_cells)
+        Weighted soft event counts summed into each position cell. A JAX
+        array is not read back: the fit rounds it to float32 and sums each
+        map's total on its device.
     initial_coefficients : np.ndarray or jax.Array, shape (n_maps, n_coefficients), optional
         Optional warm-start coefficients from a previous EM iteration.
     max_steps : int, optional
         Maximum damped Newton steps, by default ``GLM_MAX_NEWTON_STEPS``.
     warn_on_nonconvergence : bool, optional
         Whether to warn if final gradient exceeds ``GLM_CONVERGENCE_GRAD_TOL``.
-    n_maps : int, optional
-        Number of maps to fit, by default every row of ``cell_event_counts``.
-        The rows past ``n_maps`` are padding, all zero: fits of different
-        numbers of maps with equal ``n_padded_maps`` share compiled calls.
 
     Returns
     -------
@@ -2921,7 +2905,6 @@ def fit_prepared_rate_maps(
         initial_coefficients=initial_coefficients,
         max_steps=max_steps,
         warn_on_nonconvergence=warn_on_nonconvergence,
-        n_fitted_cells=n_maps,
     )
 
 
