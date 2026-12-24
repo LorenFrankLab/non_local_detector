@@ -34,8 +34,13 @@ from non_local_detector.encoding_time import (
     EncodingSupport,
     parse_tracking_intervals,
 )
-from non_local_detector.environment import Environment
+from non_local_detector.environment import (
+    Environment,
+    describe_neighbors,
+    touching_edges,
+)
 from non_local_detector.exceptions import (
+    ConfigurationError,
     DataError,
     DataQualityWarning,
     NotFittedError,
@@ -2091,9 +2096,7 @@ class _InputValidationMixin:
         if stage == "likelihood":
             self._require_decodable()
         if stage == "encoding":
-            # ``fit`` has checked its new grids; a saved one can have them.
-            for environment in getattr(self, "environments_", ()):
-                environment._refuse_touching_edges()
+            self._refuse_saved_touching_edges(corrected_only=False)
             times = _sample_times(cast("ArrayLike", position_time))
             finite = times[np.isfinite(times)]
             spike_data = self._check_spike_data(
@@ -2791,6 +2794,56 @@ class _InputValidationMixin:
                 got=f"{len(observation_models)}",
             )
 
+    def _refuse_saved_touching_edges(  # type: ignore[misc]
+        self: "non_local_detector.models.base._DetectorBase", *, corrected_only: bool
+    ) -> None:
+        """Raise if the fit's transitions were built on a layout with touching edges.
+
+        ``fit`` refuses such a layout now, so an earlier version fitted the
+        detector. Its transitions between bins belong to that layout. If the
+        environment is refitted with another order, direction or gap, or the
+        encoding model is refitted, they no longer match, and the number of
+        bins need not show it. ``state_space_`` records the layout, also in
+        saved models, whatever is done to ``environments_`` since.
+
+        Parameters
+        ----------
+        corrected_only : bool
+            Accept an environment that still has the layout, to decode the
+            model as it was fitted.
+
+        Raises
+        ------
+        ConfigurationError
+        """
+        environments = getattr(self, "environments_", ())
+        # Without a state space there are no transitions, only the grids.
+        recorded = (
+            self.state_space_.environments
+            if "state_space_" in vars(self)
+            else [environment.get_params() for environment in environments]
+        )
+        for configuration, environment in zip(recorded, environments, strict=True):
+            touching = touching_edges(configuration)
+            if not touching or (
+                corrected_only and touching_edges(environment.get_params())
+            ):
+                continue
+            msg = (
+                f"The detector was fitted with environment "
+                f"{environment.environment_name!r} laid out with different places "
+                f"at the same linear position: {describe_neighbors(touching)} "
+                "touched in the 1-D layout. Its transitions were built on that "
+                "layout and match neither a corrected environment nor a new "
+                "encoding model"
+            )
+            raise ConfigurationError(
+                msg,
+                hint="Correct edge_spacing or edge_order in the detector's "
+                "`environments`, then call fit(), which rebuilds the grid, the "
+                "transitions and the encoding model.",
+            )
+
     def _validate_time_contract(  # type: ignore[misc]
         self: "non_local_detector.models.base._DetectorBase",
     ) -> None:
@@ -2804,6 +2857,9 @@ class _InputValidationMixin:
         ------
         NotFittedError
             If the detector has no encoding model yet.
+        ConfigurationError
+            If an environment with touching edges was corrected without ``fit``
+            (see ``_refuse_saved_touching_edges``).
         ValidationError
             If the transition formula is untrusted, the saved model no longer
             rebuilds as saved, or it has a legacy or unknown time contract
@@ -2812,6 +2868,7 @@ class _InputValidationMixin:
         if not hasattr(self, "encoding_model_"):
             msg = "Detector is not fitted; call fit(...) before decoding."
             raise NotFittedError(msg)
+        self._refuse_saved_touching_edges(corrected_only=True)
         _refuse_untrusted_transition(self.discrete_transition_type, "decode")
         # A loaded detector's rebuilt structures must match the saved ones.
         rebuild_check = self.__dict__.get("_rebuild_check_")

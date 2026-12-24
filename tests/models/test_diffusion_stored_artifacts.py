@@ -24,9 +24,9 @@ import numpy as np
 import pytest
 from sklearn.base import clone
 
+from non_local_detector import environment as environment_module
 from non_local_detector import time_edges_from_centers
-from non_local_detector.environment import Environment
-from non_local_detector.exceptions import CompatibilityWarning, ValidationError
+from non_local_detector.exceptions import ParameterWarning, ValidationError
 from non_local_detector.likelihoods.diffusion import DIFFUSION_OPERATOR
 from non_local_detector.models.base import ClusterlessDetector, SortedSpikesDetector
 from tests.conftest import (
@@ -112,7 +112,7 @@ def test_sorted_diffusion_detector_pickled_by_main_decodes_as_main_did(name, rec
     Local state included, to 11d9b3de's own posterior."""
     detector = _load(name, "pickle", SortedSpikesDetector)
 
-    with pytest.warns(CompatibilityWarning, match="touch in the 1-D layout"):
+    with pytest.warns(ParameterWarning, match="touch in the 1-D layout"):
         posterior = _decode(detector, recording)
 
     reference = pickle.loads(
@@ -140,7 +140,7 @@ def test_model_file_saved_by_main_asks_for_a_refit_of_its_random_walk(name, reco
 
 @pytest.mark.filterwarnings(
     "ignore:Environment '' was saved by a version that accepted different places:"
-    "non_local_detector.exceptions.CompatibilityWarning"
+    "non_local_detector.exceptions.ParameterWarning"
 )
 def test_clusterless_diffusion_detector_pickled_by_main_asks_for_a_refit(recording):
     """A clusterless diffusion detector pickled by 11d9b3de loads, records no
@@ -164,7 +164,9 @@ def test_refitting_the_encoding_of_a_main_clusterless_detector_uses_the_new_oper
     ones 11d9b3de built, so its posterior is not a fresh fit's."""
     # Stands in for a detector whose track has no touching edges: an encoding
     # refit of this one is refused.
-    monkeypatch.setattr(Environment, "_disconnected_neighbors", lambda self: [])
+    monkeypatch.setattr(
+        environment_module, "_disconnected_neighbors", lambda configuration: []
+    )
     detector = _load(CLUSTERLESS, "pickle", ClusterlessDetector)
     fresh = clone(detector).fit(*_training_data(recording))
 

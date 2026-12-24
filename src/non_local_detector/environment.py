@@ -352,7 +352,69 @@ class _DisconnectedNeighbors(NamedTuple):
     touch: bool  # the gap is none to speak of
 
 
-def _describe_neighbors(neighbors: Sequence[_DisconnectedNeighbors]) -> str:
+def _disconnected_neighbors(
+    configuration: Mapping[str, Any],
+) -> list[_DisconnectedNeighbors]:
+    """Consecutive edges whose adjacent ends are different nodes.
+
+    Two edges can share a node and still be listed: ``(1, 2)`` then
+    ``(1, 3)`` puts node 2 next to node 1.
+
+    Parameters
+    ----------
+    configuration : Mapping[str, Any]
+        An environment's configuration (``Environment.get_params``).
+
+    Returns
+    -------
+    neighbors : list of _DisconnectedNeighbors
+        Empty without a track graph.
+    """
+    track_graph = configuration["track_graph"]
+    if track_graph is None:
+        return []
+    edge_order = _edge_order_tuples(configuration["edge_order"])
+    edge_spacing = _edge_spacing_values(configuration["edge_spacing"])
+    neighbors = []
+    # Added up as the layout adds it, so rounding closes the same gaps.
+    start: Any = 0.0
+    for index, (edge, following) in enumerate(pairwise(edge_order)):
+        spacing = (
+            edge_spacing[index] if isinstance(edge_spacing, list) else edge_spacing
+        )
+        distance = track_graph.edges[edge]["distance"]
+        following_start = start + (distance + spacing)
+        if edge[1] != following[0]:
+            neighbors.append(
+                _DisconnectedNeighbors(
+                    gap_index=index,
+                    edge=edge,
+                    following=following,
+                    spacing=spacing,
+                    touch=bool(following_start - (start + distance) < _NEGLIGIBLE_GAP),
+                )
+            )
+        start = following_start
+    return neighbors
+
+
+def touching_edges(configuration: Mapping[str, Any]) -> list[_DisconnectedNeighbors]:
+    """Consecutive edges that share a linear position but not a node there.
+
+    Parameters
+    ----------
+    configuration : Mapping[str, Any]
+        An environment's configuration (``Environment.get_params``).
+
+    Returns
+    -------
+    touching : list of _DisconnectedNeighbors
+        Empty for every layout :meth:`Environment.fit_place_grid` accepts.
+    """
+    return [pair for pair in _disconnected_neighbors(configuration) if pair.touch]
+
+
+def describe_neighbors(neighbors: Sequence[_DisconnectedNeighbors]) -> str:
     """Name the edges and the nodes at their adjacent ends, for a message."""
     n_shown = 3
     described = "; ".join(
@@ -1007,48 +1069,6 @@ class Environment:
             self.edge_spacing
         )
 
-    def _disconnected_neighbors(self) -> list[_DisconnectedNeighbors]:
-        """Consecutive edges whose adjacent ends are different nodes.
-
-        Two edges can share a node and still be listed: ``(1, 2)`` then
-        ``(1, 3)`` puts node 2 next to node 1.
-
-        Returns
-        -------
-        neighbors : list of _DisconnectedNeighbors
-            Empty without a track graph.
-        """
-        if self.track_graph is None:
-            return []
-        edge_order, edge_spacing = self._linearization_arguments()
-        neighbors = []
-        # Added up as the layout adds it, so rounding closes the same gaps.
-        start: Any = 0.0
-        for index, (edge, following) in enumerate(pairwise(edge_order)):
-            spacing = (
-                edge_spacing[index] if isinstance(edge_spacing, list) else edge_spacing
-            )
-            distance = self.track_graph.edges[edge]["distance"]
-            following_start = start + (distance + spacing)
-            if edge[1] != following[0]:
-                neighbors.append(
-                    _DisconnectedNeighbors(
-                        gap_index=index,
-                        edge=edge,
-                        following=following,
-                        spacing=spacing,
-                        touch=bool(
-                            following_start - (start + distance) < _NEGLIGIBLE_GAP
-                        ),
-                    )
-                )
-            start = following_start
-        return neighbors
-
-    def _touching_edges(self) -> list[_DisconnectedNeighbors]:
-        """Consecutive edges that share a linear position but not a node there."""
-        return [pair for pair in self._disconnected_neighbors() if pair.touch]
-
     def _refuse_touching_edges(self) -> None:
         """Raise if two different nodes have the same linear position.
 
@@ -1059,7 +1079,7 @@ class Environment:
         ------
         ConfigurationError
         """
-        touching = self._touching_edges()
+        touching = touching_edges(self.get_params())
         if not touching:
             return
         edge_order, edge_spacing = self._linearization_arguments()
@@ -1076,7 +1096,7 @@ class Environment:
         msg = (
             f"The track graph of environment {self.environment_name!r} is laid out "
             "with different places at the same linear position: "
-            f"{_describe_neighbors(touching)} are next to each other with no gap, "
+            f"{describe_neighbors(touching)} are next to each other with no gap, "
             "but those are different nodes. Samples at the two cannot be told apart"
         )
         raise ConfigurationError(
@@ -1101,12 +1121,12 @@ class Environment:
         """
         narrow = [
             pair
-            for pair in self._disconnected_neighbors()
+            for pair in _disconnected_neighbors(self.get_params())
             if pair.spacing < cast(float, self.place_bin_size)
         ]
         if narrow:
             warnings.warn(
-                f"In environment {self.environment_name!r}, {_describe_neighbors(narrow)} "
+                f"In environment {self.environment_name!r}, {describe_neighbors(narrow)} "
                 "are next to each other in the 1-D layout with a gap narrower than "
                 f"place_bin_size ({self.place_bin_size}), but those are different "
                 "nodes. Samples at the end of one edge can be binned on the other if "
@@ -1123,20 +1143,21 @@ class Environment:
         """
         if not self._is_fitted or self.get_cached("warned_touching_edges"):
             return
-        touching = self._touching_edges()
+        touching = touching_edges(self.get_params())
         if not touching:
             return
-        self.set_cached("warned_touching_edges", value=True, transient=True)
         warnings.warn(
             f"Environment {self.environment_name!r} was saved by a version that "
             "accepted different places at the same linear position: "
-            f"{_describe_neighbors(touching)} touch in the 1-D layout, but those "
+            f"{describe_neighbors(touching)} touch in the 1-D layout, but those "
             "are different nodes, so samples at the end of one may count on the other. "
             "Decoding keeps the layout the model was fitted on; refit it with a gap "
             "in edge_spacing there to correct this.",
-            CompatibilityWarning,
+            ParameterWarning,
             stacklevel=user_stacklevel(),
         )
+        # Not before: a filter that raises the warning must raise it again.
+        self.set_cached("warned_touching_edges", value=True, transient=True)
 
     def _linear_position(self, points: "np.ndarray | jax.Array") -> np.ndarray:
         """Linear position of points on the track graph, cached by value.
