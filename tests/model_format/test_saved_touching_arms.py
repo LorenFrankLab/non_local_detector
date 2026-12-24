@@ -15,11 +15,10 @@ import pytest
 from track_linearization import make_track_graph
 
 import non_local_detector as nld
-from non_local_detector import environment as environment_module
 from non_local_detector.exceptions import ConfigurationError, ParameterWarning
 from non_local_detector.models.base import SortedSpikesDetector
-from tests.compat_data.generate_touching_arms_model import TIME_EDGES, detector
-from tests.conftest import FLOAT32_ROUNDING
+from tests.compat_data.generate_touching_arms_model import TIME_EDGES, decode, detector
+from tests.conftest import FLOAT32_ROUNDING, accept_touching_edges
 from tests.models.test_stored_artifact_compatibility import COMPAT_DATA
 
 FILES = COMPAT_DATA / "main-9e25c50f"
@@ -46,10 +45,7 @@ def _recording(saved):
 
 
 def _decode(model, saved):
-    time, position, spike_times = _recording(saved)
-    return model.predict(
-        spike_times, time_edges=TIME_EDGES, position=position, position_time=time
-    ).acausal_posterior.values
+    return decode(model, *_recording(saved))
 
 
 def _as_loaded(model, path):
@@ -100,7 +96,7 @@ def test_a_refit_of_a_saved_model_is_refused_and_leaves_it(method, model, saved)
     with pytest.raises(ConfigurationError, match=r"\(1, 2\) and \(1, 3\)"):
         getattr(model, method)(time, position, spike_times, **arguments)
 
-    with pytest.warns(ParameterWarning, match="touch"):
+    with pytest.warns(ParameterWarning, match="saved by a version"):
         posterior = _decode(model, saved)
     np.testing.assert_allclose(posterior, saved["posterior"], **FLOAT32_ROUNDING)
 
@@ -122,31 +118,22 @@ def test_the_warning_is_shown_by_default(model, saved):
 
 
 @pytest.fixture
-def straight_track(monkeypatch, saved):
+def straight_track(saved):
     """A model of an earlier version whose bins stay the same when the direction
     of its second edge is corrected, so no array shape or grid hash changes."""
     time, position, spike_times = _recording(saved)
     on_track = np.column_stack([position[:, 0], np.zeros(len(position))])
-    model = nld.ContFragSortedSpikesClassifier(
-        environments=nld.Environment(
+    model = detector(0.0)
+    model.environments = (
+        nld.Environment(
             track_graph=make_track_graph(
                 [(0.0, 0.0), (20.0, 0.0), (40.0, 0.0)], [(0, 1), (1, 2)]
             ),
             edge_order=[(0, 1), (2, 1)],
             place_bin_size=2.0,
         ),
-        continuous_transition_types=[
-            [nld.EmpiricalMovement(), nld.Uniform()],
-            [nld.Uniform(), nld.Uniform()],
-        ],
-        sorted_spikes_algorithm="sorted_spikes_kde",
-        sorted_spikes_algorithm_params={"disable_progress_bar": True},
-        sampling_frequency=100.0,
     )
-    with monkeypatch.context() as earlier_version:
-        earlier_version.setattr(
-            environment_module, "_disconnected_neighbors", lambda configuration: []
-        )
+    with accept_touching_edges():
         model.fit(time, on_track, spike_times)
     return model, {**saved, "position": on_track}
 

@@ -374,27 +374,23 @@ def _disconnected_neighbors(
     if track_graph is None:
         return []
     edge_order = _edge_order_tuples(configuration["edge_order"])
-    edge_spacing = _edge_spacing_values(configuration["edge_spacing"])
+    spacings = _spacing_per_gap(
+        _edge_spacing_values(configuration["edge_spacing"]), len(edge_order) - 1
+    )
+    starts = _edge_start_positions(track_graph, edge_order, spacings)
     neighbors = []
-    # Added up as the layout adds it, so rounding closes the same gaps.
-    start: Any = 0.0
     for index, (edge, following) in enumerate(pairwise(edge_order)):
-        spacing = (
-            edge_spacing[index] if isinstance(edge_spacing, list) else edge_spacing
-        )
-        distance = track_graph.edges[edge]["distance"]
-        following_start = start + (distance + spacing)
         if edge[1] != following[0]:
+            end = starts[index] + track_graph.edges[edge]["distance"]
             neighbors.append(
                 _DisconnectedNeighbors(
                     gap_index=index,
                     edge=edge,
                     following=following,
-                    spacing=spacing,
-                    touch=bool(following_start - (start + distance) < _NEGLIGIBLE_GAP),
+                    spacing=spacings[index],
+                    touch=bool(starts[index + 1] - end < _NEGLIGIBLE_GAP),
                 )
             )
-        start = following_start
     return neighbors
 
 
@@ -416,14 +412,11 @@ def touching_edges(configuration: Mapping[str, Any]) -> list[_DisconnectedNeighb
 
 def describe_neighbors(neighbors: Sequence[_DisconnectedNeighbors]) -> str:
     """Name the edges and the nodes at their adjacent ends, for a message."""
-    n_shown = 3
-    described = "; ".join(
+    return "; ".join(
         f"edges {pair.edge} and {pair.following} (at nodes {pair.edge[1]!r} and "
         f"{pair.following[0]!r})"
-        for pair in neighbors[:n_shown]
+        for pair in neighbors
     )
-    n_more = len(neighbors) - n_shown
-    return f"{described}; and {n_more} more" if n_more > 0 else described
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
@@ -1083,33 +1076,25 @@ class Environment:
         if not touching:
             return
         edge_order, edge_spacing = self._linearization_arguments()
-        spacings = (
-            edge_spacing
-            if isinstance(edge_spacing, list)
-            else [edge_spacing] * (len(edge_order) - 1)
-        )
         suggested = [
-            "0.0" if spacing < _NEGLIGIBLE_GAP else str(spacing) for spacing in spacings
+            "0.0" if spacing < _NEGLIGIBLE_GAP else str(spacing)
+            for spacing in _spacing_per_gap(edge_spacing, len(edge_order) - 1)
         ]
         for pair in touching:
             suggested[pair.gap_index] = "gap"
         msg = (
-            f"The track graph of environment {self.environment_name!r} is laid out "
-            "with different places at the same linear position: "
-            f"{describe_neighbors(touching)} are next to each other with no gap, "
-            "but those are different nodes. Samples at the two cannot be told apart"
+            f"Environment {self.environment_name!r}: {describe_neighbors(touching)} "
+            "have no gap between them in the 1-D layout, but those are different "
+            "nodes, so samples there cannot be told apart"
         )
         raise ConfigurationError(
             msg,
-            expected="a gap between consecutive edges (a, b) and (c, d) of "
-            "edge_order wherever b != c",
             got=f"edge_spacing={self.edge_spacing!r}",
-            hint=f"Leave a gap there, edge_spacing=[{', '.join(suggested)}], or change the "
-            "order or direction of the edges. Make the gap at least "
-            f"place_bin_size ({self.place_bin_size}). The KDE likelihoods and "
-            "clusterless_gmm smooth along the 1-D layout and need a gap several "
-            "times wider than that smoothing (position_std for KDE). Then fit again, with positions "
-            "linearized with the new layout if you linearize them yourself.",
+            hint=f"Use edge_spacing=[{', '.join(suggested)}] with a gap of at least "
+            f"place_bin_size ({self.place_bin_size}), wider for likelihoods that "
+            "smooth along the layout (see Environment's edge_spacing), or change the "
+            "order or direction of the edges. Then fit again, with positions you "
+            "linearized yourself linearized again.",
         )
 
     def _warn_of_narrow_gaps(self) -> None:
@@ -1126,12 +1111,12 @@ class Environment:
         ]
         if narrow:
             warnings.warn(
-                f"In environment {self.environment_name!r}, {describe_neighbors(narrow)} "
-                "are next to each other in the 1-D layout with a gap narrower than "
-                f"place_bin_size ({self.place_bin_size}), but those are different "
-                "nodes. Samples at the end of one edge can be binned on the other if "
-                "its bins are narrower, and likelihoods that smooth along the layout "
-                "leak across the gap; use a wider edge_spacing there.",
+                f"Environment {self.environment_name!r}: {describe_neighbors(narrow)} "
+                "have a gap narrower than place_bin_size "
+                f"({self.place_bin_size}) between them in the 1-D layout, but those "
+                "are different nodes. Samples at "
+                "the end of one can be binned on the other if its bins are narrower; "
+                "use a wider edge_spacing there.",
                 ParameterWarning,
                 stacklevel=user_stacklevel(),
             )
@@ -1148,11 +1133,10 @@ class Environment:
             return
         warnings.warn(
             f"Environment {self.environment_name!r} was saved by a version that "
-            "accepted different places at the same linear position: "
-            f"{describe_neighbors(touching)} touch in the 1-D layout, but those "
-            "are different nodes, so samples at the end of one may count on the other. "
-            "Decoding keeps the layout the model was fitted on; refit it with a gap "
-            "in edge_spacing there to correct this.",
+            f"accepted {describe_neighbors(touching)} without a gap between them in "
+            "the 1-D layout. Those are different nodes, so samples at the end of "
+            "one may count on the other. Decoding keeps the layout the model was "
+            "fitted on; call fit with a gap in edge_spacing there to correct this.",
             ParameterWarning,
             stacklevel=user_stacklevel(),
         )
@@ -2808,6 +2792,38 @@ def project_points_to_segment(
     )
 
 
+def _spacing_per_gap(edge_spacing: float | list[float], n_gaps: int) -> list[float]:
+    """Return one spacing per gap, from one for all or one for each."""
+    if isinstance(edge_spacing, (int, float)):
+        return [edge_spacing] * n_gaps
+    return edge_spacing
+
+
+def _edge_start_positions(
+    track_graph: nx.Graph, edge_order: list[tuple[Any, ...]], spacings: list[float]
+) -> list[Any]:
+    """Linear position at which each edge starts in the 1-D layout.
+
+    Parameters
+    ----------
+    track_graph : nx.Graph
+        Track graph whose edges carry a ``distance`` attribute.
+    edge_order : list of 2-tuples, length n_edges
+        Order in which the edges are laid out in 1D.
+    spacings : list of float, length n_edges - 1
+        Spacing after each edge but the last.
+
+    Returns
+    -------
+    starts : list of float or np.floating, length n_edges
+        In the precision of the graph's distances.
+    """
+    starts: list[Any] = [0.0]
+    for edge, spacing in zip(edge_order[:-1], spacings, strict=True):
+        starts.append(starts[-1] + (track_graph.edges[edge]["distance"] + spacing))
+    return starts
+
+
 def _calculate_linear_position(
     track_graph: nx.Graph,
     position: np.ndarray,
@@ -2851,22 +2867,13 @@ def _calculate_linear_position(
         (np.arange(n_time), _segment_index_of_edge_id(track_graph, track_segment_id))
     ]
 
-    n_edges = len(edge_order)
-    if isinstance(edge_spacing, (int, float)):
-        edge_spacing = [
-            edge_spacing,
-        ] * (n_edges - 1)
-
-    counter = 0.0
-    start_node_linear_position: Any = []
-
-    for ind, edge in enumerate(edge_order):
-        start_node_linear_position.append(counter)
-        # No gap follows the last edge.
-        if ind < n_edges - 1:
-            counter += track_graph.edges[edge]["distance"] + edge_spacing[ind]
-
-    start_node_linear_position = np.asarray(start_node_linear_position)
+    start_node_linear_position: Any = np.asarray(
+        _edge_start_positions(
+            track_graph,
+            edge_order,
+            _spacing_per_gap(edge_spacing, len(edge_order) - 1),
+        )
+    )
 
     track_segment_id_to_start_node_linear_position = {
         track_graph.edges[e]["edge_id"]: snlp

@@ -49,26 +49,30 @@ JUNCTION_RATE_RATIO_MIN = 0.6
 JUNCTION_PEAK_RECOVERY_FRACTION = 0.5
 
 
-def _unfitted_track(nodes, edges, edge_order, edge_spacing, name, bin_size=1.0):
+def _track_env(
+    nodes,
+    edges,
+    edge_order,
+    edge_spacing,
+    name="track",
+    bin_size=1.0,
+    fit=Environment.fit_place_grid,
+):
     graph = nx.Graph()
     for node, pos in nodes.items():
         graph.add_node(node, pos=pos)
     for eid, (u, v) in enumerate(edges):
         distance = float(np.linalg.norm(np.subtract(nodes[u], nodes[v])))
         graph.add_edge(u, v, distance=distance, edge_id=eid)
-    return Environment(
-        environment_name=name,
-        place_bin_size=bin_size,
-        track_graph=graph,
-        edge_order=edge_order,
-        edge_spacing=edge_spacing,
+    return fit(
+        Environment(
+            environment_name=name,
+            place_bin_size=bin_size,
+            track_graph=graph,
+            edge_order=edge_order,
+            edge_spacing=edge_spacing,
+        )
     )
-
-
-def _track_env(nodes, edges, edge_order, edge_spacing, name="track", bin_size=1.0):
-    return _unfitted_track(
-        nodes, edges, edge_order, edge_spacing, name, bin_size
-    ).fit_place_grid()
 
 
 Y_NODES = {0: (0.0, 0.0), 1: (40.0, 0.0), 2: (70.0, 30.0), 3: (70.0, -30.0)}
@@ -411,9 +415,7 @@ def test_local_rate_at_an_arm_end_that_float32_rounds_onto_the_next_arm():
     edge must be chosen at full precision: the local rate at the arm end is the
     field there, not the junction end of the other arm."""
     nodes = {**Y_NODES, 2: (70.0, 31.0)}
-    env = fit_touching_edges(
-        _unfitted_track(nodes, Y_EDGES, Y_EDGES, edge_spacing=0.0, name="y-float32")
-    )
+    env = _track_env(nodes, Y_EDGES, Y_EDGES, 0.0, "y-float32", fit=fit_touching_edges)
     linear_end = env._linear_position(np.asarray([nodes[2]]))
     basis = make_track_graph_basis(env, KNOT_SPACING)
     assert basis.edge_index(linear_end)[0] == 1
@@ -460,9 +462,7 @@ def test_fit_cells_at_an_arm_end_stay_on_their_edge(monkeypatch):
     from non_local_detector.likelihoods import sorted_spikes_glm
 
     nodes = {**Y_NODES, 2: (70.0, 33.25)}
-    env = fit_touching_edges(
-        _unfitted_track(nodes, Y_EDGES, Y_EDGES, edge_spacing=0.0, name="y-ulp")
-    )
+    env = _track_env(nodes, Y_EDGES, Y_EDGES, 0.0, "y-ulp", fit=fit_touching_edges)
     time, position = _walk(env, (0, 1, 2, 1, 3, 1, 0), n_laps=40)
     rng = np.random.default_rng(0)
     distance = np.linalg.norm(position - np.asarray(nodes[2]), axis=1)

@@ -68,19 +68,28 @@ def detector(edge_spacing: float | list[float]) -> nld.ContFragSortedSpikesClass
     )
 
 
+def decode(
+    model: nld.ContFragSortedSpikesClassifier,
+    time: np.ndarray,
+    position: np.ndarray,
+    spike_times: list[np.ndarray],
+) -> np.ndarray:
+    """Acausal posterior of the first 40 samples, shape (40, n_state_bins)."""
+    return model.predict(
+        spike_times, time_edges=TIME_EDGES, position=position, position_time=time
+    ).acausal_posterior.values
+
+
 def main(out: Path, commit: str) -> None:
     out.mkdir(parents=True, exist_ok=True)
     time, position, spike_times = simulate()
     model = detector(0.0).fit(time, position, spike_times)
     model.save_model(out / "touching_arms.nld")
-    posterior = model.predict(
-        spike_times, time_edges=TIME_EDGES, position=position, position_time=time
-    ).acausal_posterior.values
     np.savez_compressed(
         out / "recording.npz",
         time=time,
         position=position,
-        posterior=posterior,
+        posterior=decode(model, time, position, spike_times),
         **{f"spikes_{cell}": times for cell, times in enumerate(spike_times)},
     )
     version = {

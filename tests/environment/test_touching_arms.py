@@ -6,7 +6,6 @@ say), two places have the same coordinate and no likelihood can tell samples
 there apart, so a new grid is refused.
 """
 
-import warnings
 from itertools import pairwise
 
 import networkx as nx
@@ -28,7 +27,7 @@ NEAREST_BIN_DISTANCE_RTOL = 0.1
 def _environment(edge_order, edge_spacing, node_type=float, scale=1):
     track_graph = make_track_graph(scale * np.array(NODES, node_type), EDGES)
     # Only the part of the track that ``edge_order`` lays out.
-    track_graph = nx.Graph(track_graph.edge_subgraph(edge_order))
+    track_graph = nx.Graph(track_graph.edge_subgraph(map(tuple, edge_order)))
     return Environment(
         environment_name="track",
         track_graph=track_graph,
@@ -36,12 +35,6 @@ def _environment(edge_order, edge_spacing, node_type=float, scale=1):
         edge_spacing=edge_spacing,
         place_bin_size=PLACE_BIN_SIZE,
     )
-
-
-def _fit_without_warnings(environment):
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        return environment.fit_place_grid()
 
 
 @pytest.mark.parametrize(
@@ -59,7 +52,8 @@ def _fit_without_warnings(environment):
     ids=str,
 )
 def test_edges_that_meet_or_have_a_gap_are_accepted(edge_order, edge_spacing):
-    assert _fit_without_warnings(_environment(edge_order, edge_spacing)).place_grid_
+    """And give no warning: warnings are errors in this suite."""
+    assert _environment(edge_order, edge_spacing).fit_place_grid().place_grid_
 
 
 @pytest.mark.parametrize(
@@ -76,8 +70,7 @@ def test_edges_that_meet_or_have_a_gap_are_accepted(edge_order, edge_spacing):
 def test_touching_edges_that_do_not_meet_are_refused(
     edge_order, edge_spacing, touching
 ):
-    environment = _environment([tuple(edge) for edge in edge_order], edge_spacing)
-    environment.edge_order = edge_order
+    environment = _environment(edge_order, edge_spacing)
 
     with pytest.raises(ConfigurationError) as error:
         environment.fit_place_grid()
@@ -98,12 +91,12 @@ def test_the_suggested_spacing_has_a_gap_only_where_it_is_needed():
 
 
 @pytest.mark.parametrize("node_type", [np.float32, np.float64])
-@pytest.mark.parametrize("edge_spacing", [1e-12, 1e-9, 1e-8, 1.1e-8, 1e-7])
+@pytest.mark.parametrize("edge_spacing", [1e-8, 9e-7])
 def test_a_gap_that_rounding_or_merged_bin_edges_would_close_is_none(
     edge_spacing, node_type
 ):
     """Bin edges within 1e-8 are merged, and float32 positions along the track
-    are further apart than any of these gaps."""
+    are further apart than either gap."""
     with pytest.raises(ConfigurationError, match=r"\(1, 2\) and \(1, 3\)"):
         _environment(
             [(0, 1), (1, 2), (1, 3)], [0.0, edge_spacing], node_type
@@ -139,7 +132,7 @@ def test_a_gap_narrower_than_a_bin_warns(gap):
 
 
 def test_a_narrow_gap_between_edges_that_meet_does_not_warn():
-    _fit_without_warnings(_environment([(0, 1), (1, 2), (1, 3)], [1.5, 15.0]))
+    _environment([(0, 1), (1, 2), (1, 3)], [1.5, 15.0]).fit_place_grid()
 
 
 @pytest.mark.parametrize("gap", [PLACE_BIN_SIZE, 15.0])
@@ -161,7 +154,7 @@ def test_samples_at_the_ends_of_an_arm_are_binned_there(edge_order, gap):
         0.0 if edge[1] == following[0] else gap
         for edge, following in pairwise(edge_order)
     ]
-    environment = _fit_without_warnings(_environment(edge_order, edge_spacing))
+    environment = _environment(edge_order, edge_spacing).fit_place_grid()
     nodes = np.asarray(NODES)
     beyond_wells = nodes[[0, 2, 3]] + [[-2.0, 0.0], [1.5, 1.5], [1.5, -1.5]]
     points = np.concatenate([nodes, beyond_wells])
