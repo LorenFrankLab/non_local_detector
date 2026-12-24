@@ -50,7 +50,7 @@ from non_local_detector.likelihoods.common import (
 REFERENCE_DEGREES_OF_FREEDOM = 3.0
 
 # Mark values that ``MarkReference.log_density`` evaluates at a time: 256 KiB
-# in float64, which fits in a CPU core's cache.
+# in float64, to stay in a CPU core's level-2 cache.
 _BLOCK_VALUES = 1 << 15
 
 
@@ -132,15 +132,15 @@ class MarkReference:
             raise ValidationError(msg)
         n_spikes, n_features = marks.shape
         nu = self.degrees_of_freedom
-        # Temporaries the size of all the marks would cost more to allocate
-        # than to compute.
-        n_rows = max(2, _BLOCK_VALUES // max(n_features, 1))
+        # In blocks, with each step in place: for many spikes, temporaries the
+        # size of all the marks cost page faults and cache misses.
+        n_rows = max(1, _BLOCK_VALUES // max(n_features, 1))
         log1p_sum = np.empty(n_spikes)
-        for start in range(0, n_spikes, n_rows):
-            # A lone last spike is evaluated with the one before it: NumPy
-            # adds the features of a single row of a Fortran-ordered array in
-            # another order, which rounds differently.
-            rows = slice(max(0, min(start, n_spikes - 2)), start + n_rows)
+        for start in range(0, max(n_spikes - 1, 1), n_rows):
+            # Each block also takes the next one's first spike, so that none is a
+            # lone spike: NumPy adds the features of a single row of a
+            # Fortran-ordered array in another order, which rounds differently.
+            rows = slice(start, start + n_rows + 1)
             # Standardize on the host in float64 so large waveform offsets do
             # not lose digits to float32 subtraction. The copy is overwritten.
             z = marks[rows].astype(np.float64)
