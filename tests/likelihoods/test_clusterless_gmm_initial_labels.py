@@ -10,6 +10,7 @@ from contextlib import nullcontext
 import jax
 import numpy as np
 import pytest
+import threadpoolctl
 from threadpoolctl import threadpool_info, threadpool_limits
 
 import non_local_detector.likelihoods.clusterless_gmm as clusterless_gmm_module
@@ -18,9 +19,14 @@ from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.clusterless_gmm import (
     fit_clusterless_gmm_encoding_model,
 )
-from non_local_detector.likelihoods.common import _mapped_in_threads
+from non_local_detector.likelihoods.common import (
+    _mapped_in_threads,
+    _threadpool_controller,
+)
 from non_local_detector.likelihoods.gmm import GaussianMixtureModel
 from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+from tests.conftest import EXACT
+from tests.likelihoods.conftest import assert_same_gmm_fit
 
 pytestmark = pytest.mark.filterwarnings("ignore:Clusterless GMM")
 
@@ -28,7 +34,6 @@ pytestmark = pytest.mark.filterwarnings("ignore:Clusterless GMM")
 # and several channel counts.
 ELECTRODES = ((5, 4), (0, 4), (900, 3), (300, 8), (600, 4), (450, 32))
 JOINT_COMPONENTS = 8
-FITTED = ("weights_", "means_", "covariances_", "precisions_chol_")
 
 
 def _recording(weighting: str) -> dict:
@@ -119,12 +124,7 @@ def test_fit_equals_electrodes_running_their_own_k_means(
             continue
         n_fitted += 1
         assert expected.means_.dtype == (np.float64 if float64 else np.float32)
-        assert actual.n_iter_ == expected.n_iter_
-        assert actual.lower_bound_ == expected.lower_bound_
-        for name in FITTED:
-            np.testing.assert_array_equal(
-                getattr(actual, name), getattr(expected, name), err_msg=name
-            )
+        assert_same_gmm_fit(actual, expected, EXACT)
     assert n_fitted == len(ELECTRODES) - 1
     np.testing.assert_array_equal(
         pooled["summed_ground_process_intensity"],
@@ -156,8 +156,9 @@ def test_seeded_k_means_run_once_per_electrode_off_the_calling_thread(kmeans_thr
 @pytest.mark.parametrize("weighted", [False, True])
 def test_restarts_after_the_first_ignore_the_initial_labels(weighted):
     """With ``n_init`` > 1 the given labels start the first restart only, so
-    the fit is the one that computes them itself."""
-    rng = np.random.default_rng(0)
+    the fit is the one that computes them itself. On these samples a later
+    restart gives the best fit, so labels it wrongly used would show."""
+    rng = np.random.default_rng(6)
     X = rng.uniform(0.0, 100.0, (500, 3)).astype(np.float32)
     weights = np.where(rng.random(500) < 0.3, 0.0, rng.random(500))
     sample_weight = weights if weighted else None
@@ -174,8 +175,73 @@ def test_restarts_after_the_first_ignore_the_initial_labels(weighted):
         sample_weight=sample_weight,
         _initial_labels=actual._initial_kmeans_labels(X, sample_weight),
     )
-    for name in FITTED:
-        np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
+    assert_same_gmm_fit(actual, expected, EXACT)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_initial_labels_come_from_the_samples_and_weights_fit_uses(monkeypatch, dtype):
+    """Labels can agree by chance between different weights; the inputs of the
+    k-means cannot. Weights of 1e-10 are dropped in float32 and kept in float64.
+    """
+    inputs = []
+
+    class RecordingKMeans(gmm_module.KMeans):
+        def fit(self, X, y=None, sample_weight=None):
+            inputs.append((X, sample_weight))
+            return super().fit(X, y, sample_weight=sample_weight)
+
+    monkeypatch.setattr(gmm_module, "KMeans", RecordingKMeans)
+    rng = np.random.default_rng(0)
+    X = rng.uniform(0.0, 100.0, (500, 3)).astype(dtype)
+    weights = np.where(rng.random(500) < 0.3, 1e-10, rng.random(500))
+    model = GaussianMixtureModel(n_components=6, random_state=0)
+    model._initial_kmeans_labels(X, weights)
+    with _float64_context() if dtype == np.float64 else nullcontext():
+        model.fit(X, jax.random.PRNGKey(0), sample_weight=weights)
+    for given, own in zip(*inputs, strict=True):
+        assert given.dtype == own.dtype == dtype
+        np.testing.assert_array_equal(given, own)
+
+
+def test_seeded_k_means_builds_no_threadpool_controller(monkeypatch):
+    """Building one on a pool's threads can deadlock (see ``_mapped_in_threads``)."""
+    _threadpool_controller()
+
+    def build(self):
+        msg = "built a controller"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(threadpoolctl.ThreadpoolController, "__init__", build)
+    X = np.random.default_rng(0).normal(size=(50, 2)).astype(np.float32)
+    GaussianMixtureModel(n_components=3, random_state=0)._initial_kmeans_labels(X, None)
+
+
+def test_at_most_the_set_number_of_k_means_run_at_once(monkeypatch, kmeans_threads):
+    monkeypatch.setattr(clusterless_gmm_module, "_MAX_KMEANS_THREADS", 1)
+    _fit(_recording("none"))
+    assert len({thread for thread, _ in kmeans_threads[1:]}) == 1
+
+
+def test_first_electrode_is_fitted_while_the_last_k_means_runs(monkeypatch):
+    fit_started = threading.Event()
+    overlapped = []
+    fit_density = clusterless_gmm_module._fit_gmm_density
+
+    def recorded_fit(*args, initial_labels=None, **kwargs):
+        if initial_labels is not None:
+            fit_started.set()
+        return fit_density(*args, initial_labels=initial_labels, **kwargs)
+
+    class WaitingKMeans(gmm_module.KMeans):
+        def fit(self, X, *args, **kwargs):
+            if len(X) == ELECTRODES[-1][0]:
+                overlapped.append(fit_started.wait(timeout=10.0))
+            return super().fit(X, *args, **kwargs)
+
+    monkeypatch.setattr(clusterless_gmm_module, "_fit_gmm_density", recorded_fit)
+    monkeypatch.setattr(gmm_module, "KMeans", WaitingKMeans)
+    _fit(_recording("none"))
+    assert overlapped == [True]
 
 
 def test_pool_gives_each_result_before_later_tasks_end():
@@ -192,31 +258,34 @@ def test_pool_gives_each_result_before_later_tasks_end():
         assert next(results)
 
 
-def test_pool_left_by_an_exception_drops_waiting_tasks_and_restores_blas():
-    """An electrode's failed fit ends the k-means of those after it."""
+def _blas_threads() -> set[int]:
+    return {
+        pool["num_threads"] for pool in threadpool_info() if pool["user_api"] == "blas"
+    }
 
-    def blas_threads():
-        return [
-            pool["num_threads"]
-            for pool in threadpool_info()
-            if pool["user_api"] == "blas"
-        ]
 
-    before = blas_threads()
-    started = []
-    failed = threading.Event()
+def test_pool_left_by_an_exception_waits_for_running_tasks_and_restores_blas():
+    """An electrode's failed fit cancels the k-means that have not started."""
+    started, finished = [], []
+    never = threading.Event()
 
     def task(i):
         started.append(i)
-        return i == 0 or failed.wait(timeout=0.5)
+        if i > 0:
+            never.wait(timeout=0.5)
+        finished.append(i)
 
     def fail_after_the_first():
         with _mapped_in_threads(task, range(20), max_workers=2) as results:
             next(results)
+            assert _blas_threads() == {1}
             msg = "electrode 0"
             raise RuntimeError(msg)
 
-    with pytest.raises(RuntimeError, match="electrode 0"):
-        fail_after_the_first()
-    assert len(started) < 20
-    assert blas_threads() == before
+    with threadpool_limits(limits=2, user_api="blas"):
+        before = _blas_threads()
+        with pytest.raises(RuntimeError, match="electrode 0"):
+            fail_after_the_first()
+        assert sorted(finished) == sorted(started)
+        assert len(started) < 20
+        assert _blas_threads() == before
