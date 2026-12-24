@@ -5132,7 +5132,6 @@ def test_runs_of_different_component_totals_share_the_compiled_fit(
     from non_local_detector.likelihoods import sorted_spikes_glm
 
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
-    monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda array: True)
     if not device_statistics:
         monkeypatch.setattr(
             cpm._EMRun, "_device_sums_apply", lambda self, mixture: False
@@ -5141,10 +5140,7 @@ def test_runs_of_different_component_totals_share_the_compiled_fit(
         # One byte under the counts of 3 electrodes, 204 cells and 12 components.
         monkeypatch.setattr(cpm, "_CELL_ARRAY_BYTES", 3 * 204 * 12 * 8 - 1)
     kernels = [
-        sorted_spikes_glm._poisson_regression_sums,
-        sorted_spikes_glm._poisson_hessian_sums,
-        sorted_spikes_glm._poisson_data_change_sums,
-        sorted_spikes_glm._newton_directions_float64,
+        sorted_spikes_glm._newton_solve,
         cpm._expected_count,
         cpm._position_free_statistics_block,
         cpm._best_component_distance_block,
@@ -5184,10 +5180,8 @@ def test_refit_with_fewer_rate_maps_compiles_nothing(
     at SQUAREM's extrapolated parameters included. Without validation runs,
     the first fit's one run has 14 maps, so no padding, and the refit's 13."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
-    from non_local_detector.likelihoods import sorted_spikes_glm
 
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
-    monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda array: True)
     # A program that an earlier test compiled would otherwise not be counted.
     jax.clear_caches()
 
