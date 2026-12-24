@@ -447,7 +447,7 @@ def test_fit_converges_whatever_order_float32_sums_the_rows(
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             fitted = np.asarray(
-                fit_poisson_regressions(
+                solve(
                     design_matrix[order],
                     spikes[:, order],
                     weights[order],
@@ -863,6 +863,73 @@ class TestBatchedPoissonRegression:
         assert (
             np.abs(host_warm[2] - warm[2]).max() > RESET_INTERCEPT_SHIFT_MIN
         )  # the cell was reset
+
+    @pytest.mark.parametrize("on_device", [False, True], ids=["host", "device"])
+    @pytest.mark.parametrize("case", ["cold", "warm", "singular"])
+    def test_padding_rows_of_the_counts_are_no_cells(
+        self, problem, monkeypatch, case, on_device
+    ):
+        """Zero rows after the cells' counts, which give fits of different
+        numbers of cells one compiled shape, leave the fit of the cells and
+        its warnings (their number of cells and indices) as without them:
+        from a cold start; after one step from a warm start that resets a
+        cell stuck at the rate floor and stops unconverged; and with
+        singular Newton systems, solved by least squares. With the counts
+        and the solves on the device (forced on the CPU) or on the host.
+        """
+        design_matrix, spikes, weights = problem
+        n_cells = len(spikes)
+        l2_penalty = 1e-3 * weights.sum()
+        if case == "singular":
+            l2_penalty = 0.0
+            design_matrix = np.column_stack(
+                [design_matrix, np.where(weights == 0.0, 1.0, 0.0)]
+            )
+        options = {}
+        if case == "warm":
+            warm = np.zeros((n_cells, design_matrix.shape[1]))
+            warm[2, 0] = np.log(EPS)  # at the floor: the clipped gradient is zero
+            options = {"initial_coefficients": warm, "max_steps": 1}
+        monkeypatch.setattr(
+            sorted_spikes_glm, "_solves_on_device", lambda array: on_device
+        )
+
+        def fit(counts, **kwargs):
+            if on_device:
+                with sorted_spikes_glm._float64_context():
+                    counts = jnp.asarray(counts, dtype=jnp.float64)
+            with warnings.catch_warnings(record=True) as record:
+                warnings.simplefilter("always")
+                coefficients = sorted_spikes_glm._fit_poisson_regressions(
+                    design_matrix,
+                    counts,
+                    weights,
+                    l2_penalty,
+                    penalty_matrix=None,
+                    rate_floor=EPS,
+                    initial_coefficients=options.get("initial_coefficients"),
+                    max_steps=options.get("max_steps"),
+                    warn_on_nonconvergence=True,
+                    **kwargs,
+                )
+            # Without the gradient norm, which rounding changes.
+            return np.asarray(coefficients), [
+                str(w.message).split(": largest")[0] for w in record
+            ]
+
+        own, own_messages = fit(spikes)
+        padded, messages = fit(
+            np.concatenate([spikes, np.zeros((5, spikes.shape[1]))]),
+            n_fitted_cells=n_cells,
+        )
+        assert padded.shape == own.shape
+        np.testing.assert_allclose(padded, own, **SOLVE_PLACEMENT_TOLERANCE)
+        assert messages == own_messages
+        expected = {"cold": [], "warm": ["converged"], "singular": ["singular"]}[case]
+        assert len(messages) == len(expected)
+        for message, words in zip(messages, expected, strict=True):
+            assert words in message
+            assert f"of {n_cells} cells" in message
 
     @pytest.fixture
     def device_newton_chunks(self, monkeypatch):

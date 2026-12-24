@@ -2054,6 +2054,7 @@ def _fit_poisson_regressions(
     initial_coefficients: np.ndarray | jax.Array | None,
     max_steps: int | None,
     warn_on_nonconvergence: bool,
+    n_fitted_cells: int | None = None,
 ) -> jax.Array:
     """Fit as ``fit_poisson_regressions``, with ``penalty_matrix`` already checked.
 
@@ -2062,6 +2063,12 @@ def _fit_poisson_regressions(
     it once. ``spikes`` given as a JAX array stays on its device: it is
     rounded to float32 and each cell's float64 total is summed there. See
     ``fit_poisson_regressions`` for the arguments and result.
+
+    With ``n_fitted_cells``, only the first ``n_fitted_cells`` rows of
+    ``spikes`` are cells; the rows after them are padding that lets fits of
+    different numbers of cells share compiled sums and solves. Only those
+    device computations see the padding: ``initial_coefficients``, the
+    result and the warnings are of the cells.
     """
     design_matrix = np.asarray(design_matrix, dtype=np.float32)
     if isinstance(spikes, jax.Array):
@@ -2074,7 +2081,9 @@ def _fit_poisson_regressions(
         spikes = np.asarray(spikes, dtype=np.float32)
         spike_sum = spikes.sum(axis=1, dtype=np.float64)
     weights = np.asarray(weights, dtype=np.float32)
-    n_cells = spikes.shape[0]
+    n_padded_cells = spikes.shape[0]
+    n_cells = n_padded_cells if n_fitted_cells is None else n_fitted_cells
+    spike_sum = spike_sum[:n_cells]
     n_coefficients = design_matrix.shape[1]
     penalty_mat = penalty_matrix
 
@@ -2113,13 +2122,17 @@ def _fit_poisson_regressions(
         coefficients = init.astype(np.float32).astype(np.float64)
 
     design, counts, exposure, block_rows = _row_blocks(design_matrix, spikes, weights)
-    cells_per_chunk, hessian_rows = _hessian_layout(n_cells, *design.shape)
-    padded_cells = -(-n_cells // cells_per_chunk) * cells_per_chunk
+    cells_per_chunk, hessian_rows = _hessian_layout(n_padded_cells, *design.shape)
+    n_chunked_cells = -(-n_padded_cells // cells_per_chunk) * cells_per_chunk
     penalized = np.ones(n_coefficients)
     penalized[0] = 0.0
     diagonal = np.arange(n_coefficients)
     on_accelerator = _solves_on_device(design)
     singular_cells: set[int] = set()
+
+    def on_device(values: np.ndarray) -> jax.Array:
+        """float32 (n_padded_cells, n_coefficients) device copy, zero on the padding."""
+        return jnp.asarray(pad_rows(values, n_padded_cells), dtype=jnp.float32)
 
     def evaluate(
         coefficients: np.ndarray, *, with_hessian: bool = True
@@ -2139,12 +2152,12 @@ def _fit_poisson_regressions(
             Penalized negative log likelihood per unit of total weight.
         gradient : np.ndarray, shape (n_cells, n_coefficients)
             Its gradient, per unit of total weight.
-        data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients), or None
+        data_hessian : jax.Array, shape (n_padded_cells, n_coefficients, n_coefficients), or None
             float32 negated Hessian of the data term, left on the device
             (``newton_directions`` adds the penalty and scales it); None
             without ``with_hessian``.
         """
-        device_coefficients = jnp.asarray(coefficients, dtype=jnp.float32)
+        device_coefficients = on_device(coefficients)
         data, data_gradient = _poisson_regression_sums(
             design,
             counts,
@@ -2157,19 +2170,22 @@ def _fit_poisson_regressions(
             _poisson_hessian_sums(
                 design,
                 exposure,
-                jnp.pad(device_coefficients, ((0, padded_cells - n_cells), (0, 0))),
+                jnp.pad(
+                    device_coefficients,
+                    ((0, n_chunked_cells - n_padded_cells), (0, 0)),
+                ),
                 rate_floor,
                 cells_per_chunk=cells_per_chunk,
                 block_rows=hessian_rows,
-            )[:n_cells]
+            )[:n_padded_cells]
             if with_hessian
             else None
         )
         # The penalty is on the total log likelihood, so its weight against the
         # data does not grow with the exposure. Dividing both by the exposure
         # keeps the gradient tolerances per second of exposure.
-        data = np.asarray(data, dtype=np.float64)
-        data_gradient = np.asarray(data_gradient, dtype=np.float64)
+        data = np.asarray(data, dtype=np.float64)[:n_cells]
+        data_gradient = np.asarray(data_gradient, dtype=np.float64)[:n_cells]
         if penalty_mat is None:
             loss = (
                 -data + l2_penalty * np.sum(penalized * coefficients**2, axis=1)
@@ -2188,7 +2204,7 @@ def _fit_poisson_regressions(
 
         Parameters
         ----------
-        data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+        data_hessian : jax.Array, shape (n_padded_cells, n_coefficients, n_coefficients)
             Negated Hessian of the data term, as ``evaluate`` returns it.
         cells : np.ndarray, shape (n_chosen,)
             Cells to assemble.
@@ -2200,7 +2216,7 @@ def _fit_poisson_regressions(
         # In place: these are the fit's largest arrays, and the ridge
         # touches only the diagonal.
         hessian = np.asarray(
-            data_hessian if len(cells) == n_cells else data_hessian[cells],
+            data_hessian if len(cells) == n_padded_cells else data_hessian[cells],
             dtype=np.float64,
         )
         if penalty_mat is None:
@@ -2217,7 +2233,7 @@ def _fit_poisson_regressions(
 
         Parameters
         ----------
-        data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+        data_hessian : jax.Array, shape (n_padded_cells, n_coefficients, n_coefficients)
             Negated Hessian of the data term, as ``evaluate`` returns it.
         gradient : np.ndarray, shape (n_cells, n_coefficients)
             Gradient of every cell's loss.
@@ -2261,7 +2277,7 @@ def _fit_poisson_regressions(
 
         Parameters
         ----------
-        data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+        data_hessian : jax.Array, shape (n_padded_cells, n_coefficients, n_coefficients)
             Negated Hessian of the data term, as ``evaluate`` returns it.
         gradient : np.ndarray, shape (n_cells, n_coefficients)
             Gradient of every cell's loss.
@@ -2278,10 +2294,10 @@ def _fit_poisson_regressions(
         smallest = padded_repair_count(-(-_GLM_SOLVE_MIN_CHUNK_BYTES // hessian_bytes))
         chunk = min(
             power_of_two_below(_GLM_SOLVE_CHUNK_BYTES // hessian_bytes),
-            padded_repair_count(max(len(cells), min(smallest, n_cells))),
+            padded_repair_count(max(len(cells), min(smallest, n_padded_cells))),
         )
-        n_padded_cells = -(-len(cells) // chunk) * chunk
-        padded_cells = np.pad(cells, (0, n_padded_cells - len(cells)), mode="edge")
+        n_solved = -(-len(cells) // chunk) * chunk
+        solved_cells = np.pad(cells, (0, n_solved - len(cells)), mode="edge")
         with _float64_context():
             penalty_hessian = jnp.asarray(
                 np.diag(2 * l2_penalty * penalized)
@@ -2292,12 +2308,12 @@ def _fit_poisson_regressions(
             parts = [
                 _newton_directions_float64(
                     data_hessian,
-                    jnp.asarray(padded_cells[start : start + chunk]),
-                    jnp.asarray(gradient[padded_cells[start : start + chunk]]),
+                    jnp.asarray(solved_cells[start : start + chunk]),
+                    jnp.asarray(gradient[solved_cells[start : start + chunk]]),
                     penalty_hessian,
                     total,
                 )
-                for start in range(0, n_padded_cells, chunk)
+                for start in range(0, n_solved, chunk)
             ]
             direction = np.concatenate([np.asarray(part) for part in parts])
         direction = direction[: len(cells)]
@@ -2334,13 +2350,13 @@ def _fit_poisson_regressions(
                 design,
                 counts,
                 exposure,
-                jnp.asarray(coefficients, dtype=jnp.float32),
-                jnp.asarray(step, dtype=jnp.float32),
+                on_device(coefficients),
+                on_device(step),
                 rate_floor,
                 block_rows=block_rows,
             ),
             dtype=np.float64,
-        )
+        )[:n_cells]
         if penalty_mat is None:
             penalty_change = l2_penalty * np.sum(
                 penalized * step * (2 * coefficients + step), axis=1
@@ -2385,7 +2401,11 @@ def _fit_poisson_regressions(
                 gradient[do_reset] = cold_grad[do_reset]
                 hessian = cast(
                     jax.Array,
-                    jnp.where(jnp.asarray(do_reset)[:, None, None], cold_hess, hessian),
+                    jnp.where(
+                        jnp.asarray(pad_rows(do_reset, n_padded_cells))[:, None, None],
+                        cold_hess,
+                        hessian,
+                    ),
                 )
     for step_index in range(n_steps):
         gradient_norm = np.max(np.abs(gradient), axis=1)
@@ -2869,6 +2889,7 @@ def fit_prepared_rate_maps(
     initial_coefficients: np.ndarray | jax.Array | None = None,
     max_steps: int | None = None,
     warn_on_nonconvergence: bool = True,
+    n_maps: int | None = None,
 ) -> jax.Array:
     """Fit penalized Poisson GLM rate maps on a cached ``PreparedRateMapBasis``.
 
@@ -2876,16 +2897,20 @@ def fit_prepared_rate_maps(
     ----------
     prepared : PreparedRateMapBasis
         Basis and position-cell exposure returned by :func:`prepare_rate_map_basis`.
-    cell_event_counts : np.ndarray or jax.Array, shape (n_maps, n_position_cells)
-        Weighted soft event counts summed into each position cell. A JAX
-        array is not read back: the fit rounds it to float32 and sums each
-        map's total on its device.
+    cell_event_counts : np.ndarray or jax.Array, shape (n_rows, n_position_cells)
+        Weighted soft event counts summed into each position cell, one row
+        per map. A JAX array is not read back: the fit rounds it to float32
+        and sums each map's total on its device.
     initial_coefficients : np.ndarray or jax.Array, shape (n_maps, n_coefficients), optional
         Optional warm-start coefficients from a previous EM iteration.
     max_steps : int, optional
         Maximum damped Newton steps, by default ``GLM_MAX_NEWTON_STEPS``.
     warn_on_nonconvergence : bool, optional
         Whether to warn if final gradient exceeds ``GLM_CONVERGENCE_GRAD_TOL``.
+    n_maps : int, optional
+        Number of maps to fit, by default every row of ``cell_event_counts``.
+        The rows past ``n_maps`` are padding: fits of different numbers of
+        maps with equal ``n_rows`` share compiled calls.
 
     Returns
     -------
@@ -2905,6 +2930,7 @@ def fit_prepared_rate_maps(
         initial_coefficients=initial_coefficients,
         max_steps=max_steps,
         warn_on_nonconvergence=warn_on_nonconvergence,
+        n_fitted_cells=n_maps,
     )
 
 
