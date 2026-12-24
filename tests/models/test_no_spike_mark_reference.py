@@ -604,7 +604,7 @@ def test_log_density_holds_a_block_of_marks_not_a_copy_of_them():
 
     The marks are int16, so that a float64 copy of them all would show.
     """
-    marks = np.zeros((1 << 16, 32), dtype=np.int16)
+    marks = np.zeros((1 << 19, 32), dtype=np.int16)
     reference = MarkReference(np.zeros(32), np.ones(32))
     tracemalloc.start()
     try:

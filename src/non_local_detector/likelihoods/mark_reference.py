@@ -49,9 +49,11 @@ from non_local_detector.likelihoods.common import (
 # variance stays finite.
 REFERENCE_DEGREES_OF_FREEDOM = 3.0
 
-# Mark values that ``MarkReference.log_density`` evaluates at a time: 256 KiB
-# in float64, to stay in a CPU core's level-2 cache.
-_BLOCK_VALUES = 1 << 15
+# Mark values that ``MarkReference.log_density`` evaluates at a time: 8 MiB in
+# float64. Blocks of 2**15 to 2**21 values are about as fast, but each NumPy
+# call of a block can wait 5 ms for the interpreter lock while another thread
+# runs Python code, so small blocks are then many times slower.
+_BLOCK_VALUES = 1 << 20
 
 
 @dataclass(frozen=True, eq=False)
