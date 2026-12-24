@@ -3,30 +3,38 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any
 
 import jax
 from threadpoolctl import threadpool_limits
 
 
-def _map_in_threads(
+@contextmanager
+def _mapped_in_threads(
     function: Any, *iterables: Sequence[Any], max_workers: int | None = None
-) -> list[Any]:
-    """``list(map(function, *iterables))`` evaluated on a thread pool.
+) -> Iterator[Iterator[Any]]:
+    """``map(function, *iterables)`` evaluated on a thread pool.
+
+    Gives an iterator over the results, in the input order, each available as
+    soon as its task ends, so the caller can use the first ones while the pool
+    works on the others. Leaving the context, also by an exception, drops the
+    tasks that have not started and waits for those that have.
 
     For independent per-electrode NumPy work, which mostly runs outside the
-    GIL, so the electrodes overlap. Results keep the input order. Each task
-    runs under the caller's ``jax.default_device``, which is thread-local,
-    so its JAX work goes where the caller's does.
+    GIL, so the electrodes overlap. Each task runs under the caller's
+    ``jax.default_device``, which is thread-local, so its JAX work goes where
+    the caller's does.
 
-    BLAS runs single-threaded meanwhile (restored afterwards), for two
-    reasons. Concurrent calls share OpenBLAS's threads, and its float64
-    results depend on how many threads a call gets, which would make the
-    fit differ from run to run. And scikit-learn's k-means limits BLAS to one
-    thread while it runs and then restores the limit it found, which
-    concurrent fits would interleave, leaving the process limited.
+    BLAS runs single-threaded inside the context, for the caller too, and is
+    restored afterwards. There are two reasons. Concurrent calls share
+    OpenBLAS's threads, and its float64 results depend on how many threads a
+    call gets, which would make the fit differ from run to run. And
+    scikit-learn's k-means limits BLAS to one thread while it runs and then
+    restores the limit it found, which concurrent fits would interleave,
+    leaving the process limited.
 
     At most one thread per CPU the process may run on (and at most
     ``max_workers``): more only queue, and their working sets compete for
@@ -66,4 +74,15 @@ def _map_in_threads(
             max_workers=max(1, min(len(items), n_cpus, max_workers or n_cpus))
         ) as pool,
     ):
-        return list(pool.map(call, items))
+        try:
+            yield pool.map(call, items)
+        finally:
+            pool.shutdown(cancel_futures=True)
+
+
+def _map_in_threads(
+    function: Any, *iterables: Sequence[Any], max_workers: int | None = None
+) -> list[Any]:
+    """``list(map(function, *iterables))`` evaluated by ``_mapped_in_threads``."""
+    with _mapped_in_threads(function, *iterables, max_workers=max_workers) as results:
+        return list(results)

@@ -22,7 +22,6 @@ import jax.numpy as jnp
 import numpy as np
 from numpy.typing import ArrayLike
 from sklearn.cluster import KMeans  # type: ignore[import-untyped]
-from threadpoolctl import threadpool_limits
 
 from non_local_detector._jax_typing import finfo
 from non_local_detector._warnings import user_stacklevel
@@ -1195,7 +1194,7 @@ class GaussianMixtureModel:
         Parameters
         ----------
         X : np.ndarray, shape (n_samples, n_features)
-            Samples.
+            Samples, as ``host_floating`` gives them.
         sample_weight : np.ndarray | None, shape (n_samples,)
             Per-sample weights, or None for unweighted fitting.
 
@@ -1257,7 +1256,7 @@ class GaussianMixtureModel:
                     hint="At least one sample must carry positive weight",
                     example="    sample_weight = np.ones(len(X))",
                 )
-            keep = _effective_weight_mask(sw, jax.dtypes.canonicalize_dtype(X.dtype))
+            keep = _effective_weight_mask(sw, X.dtype)
 
         # Only the kept rows are fitted, so only they must be finite. Caught
         # here for a clear message; otherwise NaN/Inf surfaces either as an
@@ -1341,6 +1340,84 @@ class GaussianMixtureModel:
 
         return keep
 
+    def _fitted_rows(
+        self, X: np.ndarray, sample_weight: np.ndarray | None
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """
+        Validate the inputs and return the rows and weights ``fit`` trains on.
+
+        Nothing here depends on JAX's 64-bit setting, which is thread-local, so
+        a worker thread selects the rows the caller's thread does.
+
+        Parameters
+        ----------
+        X : np.ndarray, shape (n_samples, n_features)
+            Samples, as ``host_floating`` gives them.
+        sample_weight : np.ndarray | None, shape (n_samples,)
+            Per-sample weights, or None for unweighted fitting.
+
+        Returns
+        -------
+        X : np.ndarray, shape (n_kept, n_features)
+            The rows kept by the zero-weight cutoff; the input itself when
+            every row is.
+        sample_weight : np.ndarray | None, shape (n_kept,)
+            Their weights rescaled to mean one, in ``X``'s dtype.
+
+        Raises
+        ------
+        ValidationError
+            If any input is inconsistent (see ``_validate_fit_inputs``).
+        """
+        keep = self._validate_fit_inputs(X, sample_weight)
+        if keep is None:
+            return X, None
+        weights = np.asarray(sample_weight, dtype=np.float64)
+        if not keep.all():
+            X, weights = X[keep], weights[keep]
+        # Divide by the maximum first, in float64: the rescaled sum is then
+        # bounded by the number of samples, so even huge float64 weights
+        # cannot overflow the sum used for the mean-one rescale. The
+        # division also makes each weight's own magnitude irrelevant -- only
+        # its ratio to the largest weight, which ``keep`` has already
+        # bounded below. A new array, so the caller's weights are untouched.
+        weights = weights / np.max(weights)
+        weights *= X.shape[0] / np.sum(weights)
+        return X, weights.astype(X.dtype)
+
+    def _initial_kmeans_labels(
+        self, X: np.ndarray, sample_weight: np.ndarray | None
+    ) -> np.ndarray:
+        """
+        KMeans labels ``fit`` starts its first restart from.
+
+        ``fit`` computes them itself unless it is given them. Computing them
+        beforehand lets a caller with several models run their KMeans, which is
+        host work, on several threads and still fit one model at a time on the
+        device. Needs a set ``random_state``: without one KMeans draws from
+        NumPy's global generator, whose state then depends on the threads'
+        order.
+
+        Parameters
+        ----------
+        X : np.ndarray, shape (n_samples, n_features)
+            The samples ``fit`` will be given, as ``host_floating`` gives them.
+        sample_weight : np.ndarray | None, shape (n_samples,)
+            The weights ``fit`` will be given.
+
+        Returns
+        -------
+        labels : np.ndarray, shape (n_kept,)
+            One cluster index per row ``fit`` trains on (see ``_fitted_rows``).
+
+        Raises
+        ------
+        ValidationError
+            If ``fit`` would reject the samples or weights.
+        """
+        rows, weights = self._fitted_rows(X, sample_weight)
+        return self._kmeans_labels(rows, self.random_state, weights)
+
     def fit(
         self,
         X: Array | np.ndarray,
@@ -1348,6 +1425,7 @@ class GaussianMixtureModel:
         sample_weight: Array | np.ndarray | None = None,
         *,
         min_padded_samples: int = 0,
+        _initial_labels: np.ndarray | None = None,
     ) -> GaussianMixtureModel:
         """
         Fit the model by EM.
@@ -1379,6 +1457,9 @@ class GaussianMixtureModel:
             padding rows carry no weight; the fit changes only by
             floating-point rounding. Must be a nonnegative integer; it has no
             effect when ``sample_weight`` is None.
+        _initial_labels : np.ndarray | None, shape (n_kept,)
+            Internal: this model's ``_initial_kmeans_labels`` for ``X`` and
+            ``sample_weight``, computed beforehand. Direct callers omit it.
 
         Returns
         -------
@@ -1406,30 +1487,16 @@ class GaussianMixtureModel:
         # Convert, validate, select and pad on the host: there nothing compiles
         # for a new sample count, and JAX arithmetic cannot flush subnormal
         # weights to zero or narrow finite float64 weights to float32. EM sees
-        # one padded upload. ``keep`` marks the rows EM will see; the count
-        # guards were applied to exactly those rows, so the guards and the
-        # fitted data agree.
-        X = host_floating(X)
-        host_weights = None if sample_weight is None else np.asarray(sample_weight)
-        keep = self._validate_fit_inputs(X, host_weights)
+        # one padded upload. The count guards were applied to exactly the rows
+        # EM will see, so the guards and the fitted data agree.
+        X, sw = self._fitted_rows(
+            host_floating(X),
+            None if sample_weight is None else np.asarray(sample_weight),
+        )
 
         best_lower_bound = -jnp.inf
         init_keys = jax.random.split(key, self.n_init)
 
-        sw = None
-        if keep is not None:  # sample_weight was given
-            weights = np.asarray(host_weights, dtype=np.float64)
-            if not keep.all():
-                X, weights = X[keep], weights[keep]
-            # Divide by the maximum first, in float64: the rescaled sum is then
-            # bounded by the number of samples, so even huge float64 weights
-            # cannot overflow the sum used for the mean-one rescale. The
-            # division also makes each weight's own magnitude irrelevant -- only
-            # its ratio to the largest weight, which ``keep`` has already
-            # bounded below. A new array, so the caller's weights are untouched.
-            weights = weights / np.max(weights)
-            weights *= X.shape[0] / np.sum(weights)
-            sw = weights.astype(X.dtype)
         em_inputs = _em_inputs(X, sw, min_padded_samples)
         sw_em, X_em = em_inputs
 
@@ -1450,7 +1517,12 @@ class GaussianMixtureModel:
         n_invalid = 0
         for i in range(self.n_init):
             params = self._initialize_parameters(
-                X, init_keys[i], sample_weight=sw, init_index=i, em_inputs=em_inputs
+                X,
+                init_keys[i],
+                sample_weight=sw,
+                init_index=i,
+                em_inputs=em_inputs,
+                labels=_initial_labels if i == 0 else None,
             )
             (final_w, final_m, final_S), final_precision, *scalars = _em_fit_checked(
                 X_em,
@@ -1603,6 +1675,56 @@ class GaussianMixtureModel:
         return cast(Array, log_likelihoods)
 
     # ----------------- Initialization helpers -----------------
+    def _kmeans_labels(
+        self,
+        X: np.ndarray,
+        seed: int | None,
+        sample_weight: np.ndarray | None,
+    ) -> np.ndarray:
+        """
+        Cluster labels from sklearn KMeans, on the host.
+
+        A seeded fit runs KMeans on a single OpenMP thread. With more threads
+        scikit-learn merges per-thread partial sums in completion order, so the
+        centers vary in their last bits between runs and a point near a
+        cluster boundary can change label, which moves the whole EM fit.
+
+        Parameters
+        ----------
+        X : np.ndarray, shape (n_samples, n_features)
+            Samples.
+        seed : int | None
+            KMeans's random state; None draws from NumPy's global generator.
+        sample_weight : np.ndarray | None, shape (n_samples,)
+            Relative sample weights for KMeans centers and initialization.
+
+        Returns
+        -------
+        labels : np.ndarray, shape (n_samples,)
+        """
+        # Private, but scikit-learn has no public way to reach the threadpoolctl
+        # controller it caches. ``threadpool_limits`` would build a new one,
+        # which can deadlock on a thread pool (see ``_map_in_threads``).
+        # Imported here so that its removal breaks only these fits, not
+        # importing the package.
+        from sklearn.utils.parallel import (  # type: ignore[import-untyped]
+            _get_threadpool_controller,
+        )
+
+        single_thread = (
+            nullcontext()
+            if seed is None
+            else _get_threadpool_controller().limit(limits=1, user_api="openmp")
+        )
+        with single_thread:
+            km = KMeans(
+                n_clusters=self.n_components,
+                init=self.kmeans_init,
+                n_init=self.kmeans_n_init,
+                random_state=seed,
+            ).fit(X, sample_weight=sample_weight)
+        return cast(np.ndarray, km.labels_)
+
     def _initialize_random(self, X: Array | np.ndarray, key: jax.Array) -> Array:
         """
         Random soft responsibilities.
@@ -1634,6 +1756,7 @@ class GaussianMixtureModel:
         *,
         sample_weight: Array | np.ndarray | None = None,
         n_rows: int | None = None,
+        labels: np.ndarray | None = None,
     ) -> np.ndarray:
         """
         One-hot responsibilities from sklearn KMeans, on the host.
@@ -1653,6 +1776,8 @@ class GaussianMixtureModel:
             Rows of the result, at least ``n_samples``; the rows after the
             first ``n_samples`` repeat the first sample's label, as
             ``_zero_weight_padded`` pads ``X``. By default ``n_samples``.
+        labels : np.ndarray, optional, shape (n_samples,)
+            This restart's KMeans labels, if already computed.
 
         Returns
         -------
@@ -1671,11 +1796,6 @@ class GaussianMixtureModel:
         - ``random_state`` set, ``init_index > 0``: derive a distinct,
           reproducible seed from ``key`` so ``n_init`` restarts differ instead
           of repeating the primary init.
-
-        A seeded fit runs KMeans on a single OpenMP thread. With more threads
-        scikit-learn merges per-thread partial sums in completion order, so the
-        centers vary in their last bits between runs and a point near a
-        cluster boundary can change label, which moves the whole EM fit.
         """
         n_samples, _ = X.shape
         X_np = np.asarray(X)
@@ -1692,24 +1812,12 @@ class GaussianMixtureModel:
                     jnp.iinfo(jnp.int32).max,  # type: ignore[no-untyped-call]  # jnp.iinfo is untyped
                 )
             )
-        single_thread = (
-            nullcontext()
-            if seed is None
-            else threadpool_limits(limits=1, user_api="openmp")
-        )
-        with single_thread:
-            km = KMeans(
-                n_clusters=self.n_components,
-                init=self.kmeans_init,
-                n_init=self.kmeans_n_init,
-                random_state=seed,
-            ).fit(
+        if labels is None:
+            labels = self._kmeans_labels(
                 X_np,
-                sample_weight=(
-                    None if sample_weight is None else np.asarray(sample_weight)
-                ),
+                seed,
+                None if sample_weight is None else np.asarray(sample_weight),
             )
-        labels = km.labels_
         resp_np = np.zeros(
             (n_samples if n_rows is None else n_rows, self.n_components),
             dtype=X_np.dtype,
@@ -1726,6 +1834,7 @@ class GaussianMixtureModel:
         init_index: int = 0,
         *,
         em_inputs: tuple[Array | None, Array],
+        labels: np.ndarray | None = None,
     ) -> Params:
         """
         Construct initial (weights, means, covariances).
@@ -1755,6 +1864,8 @@ class GaussianMixtureModel:
             ``_em_inputs(X, sample_weight)``: the rows EM runs on. The
             estimate runs on them too, with the responsibilities padded on
             the host the same way.
+        labels : np.ndarray, optional, shape (n_samples,)
+            This restart's KMeans labels, if already computed.
 
         Returns
         -------
@@ -1773,7 +1884,12 @@ class GaussianMixtureModel:
         resp: Array | np.ndarray
         if self.init_params == "kmeans":
             resp = self._initialize_kmeans_resp(
-                X, key, init_index, sample_weight=sample_weight, n_rows=em_X.shape[0]
+                X,
+                key,
+                init_index,
+                sample_weight=sample_weight,
+                n_rows=em_X.shape[0],
+                labels=labels,
             )
         elif self.init_params == "random":
             resp = self._initialize_random(X, key)

@@ -145,7 +145,10 @@ from non_local_detector.likelihoods.common.spike_rows import (
     spike_row_ids,
     sum_spikes_into_rows,
 )
-from non_local_detector.likelihoods.common.threads import _map_in_threads
+from non_local_detector.likelihoods.common.threads import (
+    _map_in_threads,
+    _mapped_in_threads,
+)
 from non_local_detector.likelihoods.common.validation import (
     as_array,
     as_arrays,
@@ -206,6 +209,7 @@ __all__ = [
     "_kde_block_rows",
     "_log_kernel_matrix",
     "_map_in_threads",
+    "_mapped_in_threads",
     "_matrix_emission_is_safe",
     "_normalized_row_ids",
     "_poisson_nonlocal_log_likelihood",

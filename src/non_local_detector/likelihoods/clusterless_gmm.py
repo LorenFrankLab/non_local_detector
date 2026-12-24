@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Iterable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from functools import partial
 from typing import Any, NamedTuple, TypedDict, cast
@@ -50,6 +51,7 @@ from non_local_detector.likelihoods.common import (
     LOG_RATE_EPS_HZ,
     SpikeBlocks,
     SpikeTimeOrder,
+    _mapped_in_threads,
     as_arrays,
     common_mark_dtype,
     deterministic_row_add,
@@ -115,6 +117,14 @@ DEFAULT_GMM_REG_COVAR = 1.0
 # about a second. Larger fits keep their own sizes so they do not slow every
 # other electrode.
 _ACCELERATOR_SHARED_FIT_MAX_ROWS = 2**17
+
+# Joint fits' k-means run at once. scikit-learn's k-means iterations overlap on
+# threads, but its k-means++ seeding, about a fifth of the time, hardly does:
+# eight 200,000-spike seedings with 9 features took 8.4 s on 8 threads and
+# 6.3 s in turn, competing for the interpreter lock, which the calling
+# thread's EM needs too. Of 4, 8 and one thread per electrode, 4 gave the
+# fastest fits of three recordings, or tied.
+_MAX_KMEANS_THREADS = 4
 
 # ---------------------------------------------------------------------
 # Helpers
@@ -803,6 +813,7 @@ def _fit_gmm_density(
     max_iter: int = 200,
     tol: float = 1e-3,
     min_padded_samples: int = 0,
+    initial_labels: np.ndarray | None = None,
 ) -> GaussianMixtureModel:
     """Fit a GMM density model on samples X (optionally weighted).
 
@@ -832,6 +843,9 @@ def _fit_gmm_density(
     min_padded_samples : int, optional
         Minimum padded row count of a weighted fit, by default 0 (see
         ``GaussianMixtureModel.fit``).
+    initial_labels : np.ndarray, shape (n_kept,), optional
+        The fit's k-means labels, from ``_initial_joint_labels``; by default
+        the fit runs its k-means itself.
 
     Returns
     -------
@@ -850,8 +864,58 @@ def _fit_gmm_density(
         kmeans_n_init=1,
         random_state=random_state,
     )
-    gmm.fit(X, key, sample_weight=weights, min_padded_samples=min_padded_samples)
+    gmm.fit(
+        X,
+        key,
+        sample_weight=weights,
+        min_padded_samples=min_padded_samples,
+        _initial_labels=initial_labels,
+    )
     return gmm
+
+
+def _initial_joint_labels(
+    joint_fits: Sequence[_JointFit],
+    n_components: Sequence[int],
+    random_state: int | None,
+) -> AbstractContextManager[Iterable[np.ndarray | None]]:
+    """Run the k-means that starts each joint fit on a thread pool.
+
+    k-means runs on the host, on one core per electrode, and with EM on an
+    accelerator takes most of a refit. At most ``_MAX_KMEANS_THREADS`` run at
+    once. The pool returns only the labels: each electrode's responsibilities
+    are still built and uploaded when it is its turn to be fitted, one
+    electrode at a time.
+
+    Parameters
+    ----------
+    joint_fits : sequence of _JointFit, length n_fits
+        The fits' samples and weights.
+    n_components : sequence of int, length n_fits
+        Their component counts.
+    random_state : int or None
+        Their random state. Without one, k-means draws from NumPy's global
+        generator, and the order in which threads draw from it varies; each
+        fit then runs its own k-means in turn, so ``np.random.seed`` still
+        reproduces the fits.
+
+    Returns
+    -------
+    labels : context manager of an iterable of np.ndarray or None
+        Each fit's ``initial_labels`` for ``_fit_gmm_density``, in order, as
+        they become available. The pool runs inside the context.
+    """
+    if random_state is None:
+        return nullcontext([None] * len(joint_fits))
+    # The labels depend on no other setting of the fits.
+    return _mapped_in_threads(
+        lambda joint_fit, k: GaussianMixtureModel(
+            n_components=k, random_state=random_state
+        )._initial_kmeans_labels(joint_fit.samples, joint_fit.sample_weight),
+        joint_fits,
+        n_components,
+        max_workers=_MAX_KMEANS_THREADS,
+    )
 
 
 def _position_marginal(
@@ -1284,37 +1348,47 @@ def fit_clusterless_gmm_encoding_model(
         max_rows=_ACCELERATOR_SHARED_FIT_MAX_ROWS,
     )
 
-    # Fit per-electrode models
-    for joint_fit in tqdm(
+    # Fit per-electrode models, each while the later electrodes' k-means run
+    with _initial_joint_labels(
         joint_fits,
-        desc="Encoding models (GMM)",
-        unit="electrode",
-        disable=disable_progress_bar,
-    ):
-        electrode = joint_fit.electrode
-        # Joint GMM over [position, waveform]
-        joint_gmm = _fit_gmm_density(
-            X=joint_fit.samples,
-            weights=joint_fit.sample_weight,
-            n_components=effective_joint_components[electrode],
-            random_state=gmm_random_state,
-            covariance_type=gmm_covariance_type_joint,
-            reg_covar=gmm_reg_covar,
-            max_iter=gmm_max_iter,
-            tol=gmm_tol,
-            min_padded_samples=min_padded_samples,
-        )
-        joint_models[electrode] = joint_gmm
-        gpi_gmm = _position_marginal(joint_gmm, joint_fit.n_position_dims)
-        gpi_models[electrode] = gpi_gmm
+        [effective_joint_components[fit.electrode] for fit in joint_fits],
+        gmm_random_state,
+    ) as initial_labels:
+        for joint_fit, labels in zip(
+            tqdm(
+                joint_fits,
+                desc="Encoding models (GMM)",
+                unit="electrode",
+                disable=disable_progress_bar,
+            ),
+            initial_labels,
+            strict=True,
+        ):
+            electrode = joint_fit.electrode
+            # Joint GMM over [position, waveform]
+            joint_gmm = _fit_gmm_density(
+                X=joint_fit.samples,
+                weights=joint_fit.sample_weight,
+                n_components=effective_joint_components[electrode],
+                random_state=gmm_random_state,
+                covariance_type=gmm_covariance_type_joint,
+                reg_covar=gmm_reg_covar,
+                max_iter=gmm_max_iter,
+                tol=gmm_tol,
+                min_padded_samples=min_padded_samples,
+                initial_labels=labels,
+            )
+            joint_models[electrode] = joint_gmm
+            gpi_gmm = _position_marginal(joint_gmm, joint_fit.n_position_dims)
+            gpi_models[electrode] = gpi_gmm
 
-        # Expected-counts term at bins: mean_rate * (gpi / occupancy), in log
-        # space; zero at unresolved bins.
-        summed_ground_process_intensity += _ground_process_intensity(
-            mean_rates[electrode],
-            _gmm_logp(gpi_gmm, device_bin_centers),
-            place_log_occupancy,
-        )
+            # Expected-counts term at bins: mean_rate * (gpi / occupancy), in log
+            # space; zero at unresolved bins.
+            summed_ground_process_intensity += _ground_process_intensity(
+                mean_rates[electrode],
+                _gmm_logp(gpi_gmm, device_bin_centers),
+                place_log_occupancy,
+            )
 
     return {
         "algorithm": "clusterless_gmm",
