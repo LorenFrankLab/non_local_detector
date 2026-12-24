@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import warnings
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -499,8 +500,12 @@ def test_training_seconds_by_block_leaves_untracked_gaps_out():
 
 @pytest.mark.parametrize(
     "distance",
-    [_best_component_distance, _best_component_distance_device],
-    ids=["host", "device"],
+    [
+        _best_component_distance,
+        partial(_best_component_distance_device, n_padded_components=2),
+        partial(_best_component_distance_device, n_padded_components=7),
+    ],
+    ids=["host", "device", "device, padded components"],
 )
 @pytest.mark.parametrize(
     ("support_size", "rank", "with_whitener"),
@@ -600,10 +605,14 @@ def test_device_distance_flags_the_blocks_the_host_distance_flags(
     probabilities included. The device kernel runs on whatever JAX's default
     device is."""
     model, _ = planted_fit
+    device_distance = partial(
+        _best_component_distance_device,
+        n_padded_components=max(m.n_components for m in model["mark_mixtures"]),
+    )
     flagged = {}
     for on_accelerator, distance in (
         (False, _best_component_distance),
-        (True, _best_component_distance_device),
+        (True, device_distance),
     ):
         flagged[on_accelerator] = [
             transient_mark_blocks(
@@ -628,7 +637,7 @@ def test_device_distance_flags_the_blocks_the_host_distance_flags(
         strict=True,
     ):
         np.testing.assert_allclose(
-            _best_component_distance_device(mixture, marks),
+            device_distance(mixture, marks),
             _best_component_distance(mixture, marks),
             **FLOAT64_ROUNDING,
         )
@@ -643,9 +652,9 @@ def test_the_fit_checks_with_the_device_distance_on_an_accelerator(
     scored = []
     device_distance = clusterless_probe_mixture._best_component_distance_device
 
-    def recording_distance(mixture, marks):
+    def recording_distance(mixture, marks, **kwargs):
         scored.append(len(marks))
-        return device_distance(mixture, marks)
+        return device_distance(mixture, marks, **kwargs)
 
     monkeypatch.setattr(
         clusterless_probe_mixture, "_default_device_is_accelerator", lambda: True
