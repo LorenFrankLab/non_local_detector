@@ -96,6 +96,7 @@ from non_local_detector.likelihoods.common import (
     own_rows,
     pad_rows,
     padded_sample_count,
+    padded_tile_count,
     prepare_decode_rows,
     require_position,
     select_spike_rows,
@@ -1358,9 +1359,13 @@ def fit_clusterless_mark_glm_encoding_model(
         sample_weights=weights[support.indices],
     )
     emission_design_info = prepared.emission_design_info
-    device_coefficients = fit_prepared_rate_maps(
-        prepared, event_counts(prepared.sample_cells, prepared.n_position_cells)
-    )
+    cell_counts = event_counts(prepared.sample_cells, prepared.n_position_cells)
+    if _default_device_is_accelerator():
+        # A refit's mixtures can have another total number of components.
+        # Maps without events, after the mixtures', bring it to one of a few
+        # sizes, so the fits share the compiled solve; none is read below.
+        cell_counts = pad_rows(cell_counts, padded_tile_count(n_maps))
+    device_coefficients = fit_prepared_rate_maps(prepared, cell_counts)
     # Each map is clamped at its largest rate over the training positions, so
     # no map extrapolates above it where the fit had no data.
     caps = training_rate_caps(
@@ -1371,7 +1376,7 @@ def fit_clusterless_mark_glm_encoding_model(
         capped_rates(
             glm_rates(prepared.emission_predict_matrix, device_coefficients), caps
         )
-    )
+    )[:, :n_maps]
     coefficients = np.asarray(device_coefficients)
     rate_coefficients: list[np.ndarray | jax.Array | None] = []
     log_rate_maps: list[np.ndarray | None] = []

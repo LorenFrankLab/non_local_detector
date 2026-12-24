@@ -33,6 +33,7 @@ from non_local_detector.exceptions import DataQualityWarning, ValidationError
 from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     clusterless_mark_glm,
+    sorted_spikes_glm,
 )
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     MarkMixture,
@@ -68,6 +69,7 @@ from tests.likelihoods.conftest import (
     REGROUPED_FLOAT32,
     assert_passes_score_as_one,
     capture_variational_fits,
+    count_compilations,
     training_mark_references,
     variational_fit_argument,
 )
@@ -2053,6 +2055,67 @@ def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d
             track_1d["spike_times"][electrode], sample_weights
         )[support.indices]
         np.testing.assert_allclose(electrode_counts, expected, **FLOAT64_ROUNDING)
+
+
+def test_fits_of_other_component_totals_share_the_compiled_solve(
+    monkeypatch, track_1d, rate_maps_solved_to_optimum
+):
+    """On an accelerator (forced on the CPU) the rate maps, one per mark
+    component, are padded to a shared count, here 8, so after a fit of 4
+    components in total a fit of 6 compiles only its marks' fit, which takes
+    the number of components requested. The padding maps are no part of the
+    encoding model, which is that of the 4 or 6 maps alone."""
+
+    def fits():
+        sorted_spikes_glm._newton_solve.clear_cache()
+        encodings, compiled = [], []
+        for n_mark_components in (2, 3):
+            with count_compilations() as programs:
+                encodings.append(
+                    fit_clusterless_mark_glm_encoding_model(
+                        track_1d["time"],
+                        track_1d["position"],
+                        track_1d["spike_times"],
+                        track_1d["features"],
+                        track_1d["environment"],
+                        n_mark_components=n_mark_components,
+                    )
+                )
+            # JAX 0.12 also compiles a trivial program per shape of a host
+            # array it uploads ("stage").
+            compiled.append(
+                set(programs) - {"jit(_fit_variational_mixture)", "jit(stage)"}
+            )
+        return encodings, compiled
+
+    monkeypatch.setattr(
+        clusterless_mark_glm, "_default_device_is_accelerator", lambda: False
+    )
+    own, compiled = fits()
+    assert [sum(m.n_components for m in e["mark_mixtures"]) for e in own] == [4, 6]
+    assert "jit(_newton_solve)" in compiled[1]
+
+    monkeypatch.setattr(
+        clusterless_mark_glm, "_default_device_is_accelerator", lambda: True
+    )
+    monkeypatch.setattr(clusterless_mark_glm, "padded_tile_count", lambda n: 8)
+    padded, compiled = fits()
+    assert "jit(_newton_solve)" in compiled[0]
+    assert compiled[1] == set()
+    for encoding, expected in zip(padded, own, strict=True):
+        assert [len(c) for c in encoding["rate_coefficients"]] == [
+            len(c) for c in expected["rate_coefficients"]
+        ]
+        for key in ("log_rate_maps", "rate_caps"):
+            for actual, desired in zip(encoding[key], expected[key], strict=True):
+                np.testing.assert_allclose(
+                    actual, desired, rtol=RATE_MAP_CONVERGENCE_RTOL
+                )
+        np.testing.assert_allclose(
+            encoding["summed_ground_process_intensity"],
+            expected["summed_ground_process_intensity"],
+            rtol=RATE_MAP_CONVERGENCE_RTOL,
+        )
 
 
 def test_clusterless_mark_glm_smoothness_length_roundtrip(tmp_path, track_1d):
