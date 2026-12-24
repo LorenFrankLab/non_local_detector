@@ -871,11 +871,12 @@ class TestBatchedPoissonRegression:
     ):
         """Zero rows after the cells' counts, which give fits of different
         numbers of cells one compiled shape, leave the fit of the cells and
-        its warnings (their number of cells and indices) as without them:
-        from a cold start; after one step from a warm start that resets a
-        cell stuck at the rate floor and stops unconverged; and with
-        singular Newton systems, solved by least squares. With the counts
-        and the solves on the device (forced on the CPU) or on the host.
+        its warnings (their number of cells and indices) as without them, to
+        the rounding of the float32 sums: from a cold start; after one step
+        from a warm start that resets a cell stuck at the rate floor and
+        stops unconverged; and with singular Newton systems, solved by least
+        squares. With the counts and the solves on the device (forced on the
+        CPU) or on the host.
         """
         design_matrix, spikes, weights = problem
         n_cells = len(spikes)
@@ -923,7 +924,24 @@ class TestBatchedPoissonRegression:
             n_fitted_cells=n_cells,
         )
         assert padded.shape == own.shape
-        np.testing.assert_allclose(padded, own, **SOLVE_PLACEMENT_TOLERANCE)
+        # A sum over more rows can round differently on some CPUs.
+        if case == "warm":  # one step, so no optimum to compare at
+            np.testing.assert_allclose(
+                padded, own, rtol=0, atol=NEWTON_STOP_COEFFICIENT_ATOL
+            )
+            assert padded[2, 0] - warm[2, 0] > RESET_INTERCEPT_SHIFT_MIN
+        else:
+            objectives = [
+                _poisson_objective64(design_matrix, spikes, weights, c, l2_penalty)
+                for c in (padded, own)
+            ]
+            np.testing.assert_allclose(
+                *objectives,
+                rtol=0,
+                atol=LEAST_SQUARES_OBJECTIVE_ATOL
+                if case == "singular"
+                else NEWTON_STOP_OBJECTIVE_ATOL,
+            )
         assert messages == own_messages
         expected = {"cold": [], "warm": ["converged"], "singular": ["singular"]}[case]
         assert len(messages) == len(expected)

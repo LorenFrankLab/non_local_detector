@@ -5248,9 +5248,10 @@ def test_padding_rate_maps_change_nothing(
     for key in ("n_iterations", "n_map_evaluations", "squarem_fallbacks"):
         assert padded["em_diagnostics"][key] == own["em_diagnostics"][key]
     np.testing.assert_allclose(
-        np.concatenate(padded["rate_caps"]),
-        np.concatenate(own["rate_caps"]),
-        **FLOAT32_RELATIVE,
+        np.log(np.concatenate(padded["rate_caps"])),
+        np.log(np.concatenate(own["rate_caps"])),
+        rtol=0.0,
+        atol=SHARED_FIT_LOG_RATE_MAP_ATOL,
     )
 
 
