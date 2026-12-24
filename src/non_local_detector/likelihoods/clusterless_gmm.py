@@ -860,9 +860,6 @@ def _fit_gmm_density(
         reg_covar=reg_covar,
         max_iter=max_iter,
         tol=tol,
-        init_params="kmeans",
-        kmeans_init="k-means++",
-        kmeans_n_init=1,
         random_state=random_state,
     )
     gmm.fit(
@@ -906,9 +903,7 @@ def _initial_joint_labels(
     """
     if random_state is None:
         return nullcontext([None] * len(joint_fits))
-    # ``_fit_gmm_density`` sets ``init_params``, ``kmeans_init`` and
-    # ``kmeans_n_init`` to the class defaults this relies on; the fits' other
-    # settings do not affect the labels.
+    # The fits' other settings do not affect the labels.
     return _mapped_in_threads(
         lambda joint_fit: GaussianMixtureModel(
             n_components=joint_fit.n_components, random_state=random_state

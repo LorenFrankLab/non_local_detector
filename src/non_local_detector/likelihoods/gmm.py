@@ -1176,7 +1176,7 @@ class GaussianMixtureModel:
 
     # ----------------- Public API -----------------
     def _validate_fit_inputs(
-        self, X: np.ndarray, sample_weight: np.ndarray | None
+        self, X: np.ndarray, sample_weight: Array | np.ndarray | None
     ) -> np.ndarray | None:
         """
         Validate fit inputs whose constraints depend on ``X``, and select rows.
@@ -1342,7 +1342,7 @@ class GaussianMixtureModel:
         return keep
 
     def _fitted_rows(
-        self, X: np.ndarray, sample_weight: np.ndarray | None
+        self, X: np.ndarray, sample_weight: Array | np.ndarray | None
     ) -> tuple[np.ndarray, np.ndarray | None]:
         """
         Validate the inputs and return the rows and weights ``fit`` trains on.
@@ -1391,31 +1391,12 @@ class GaussianMixtureModel:
         self, X: np.ndarray, sample_weight: np.ndarray | None
     ) -> np.ndarray:
         """
-        KMeans labels ``fit`` starts its first restart from.
+        KMeans labels ``fit`` starts its first restart from, shape (n_kept,).
 
         ``fit`` computes them itself unless it is given them. Computing them
-        beforehand lets a caller with several models run their KMeans, which is
-        host work, on several threads and still fit one model at a time on the
-        device. Needs a set ``random_state``: without one KMeans draws from
-        NumPy's global generator, whose state then depends on the threads'
-        order.
-
-        Parameters
-        ----------
-        X : np.ndarray, shape (n_samples, n_features)
-            The samples ``fit`` will be given, as ``host_floating`` gives them.
-        sample_weight : np.ndarray | None, shape (n_samples,)
-            The weights ``fit`` will be given.
-
-        Returns
-        -------
-        labels : np.ndarray, shape (n_kept,)
-            One cluster index per row ``fit`` trains on (see ``_fitted_rows``).
-
-        Raises
-        ------
-        ValidationError
-            If ``fit`` would reject the samples or weights.
+        beforehand lets a caller with several seeded models run their KMeans,
+        which is host work, on several threads and still fit one model at a
+        time on the device. The arguments are those of ``_fitted_rows``.
         """
         rows, weights = self._fitted_rows(X, sample_weight)
         return self._kmeans_labels(rows, self.random_state, weights)
@@ -1491,10 +1472,7 @@ class GaussianMixtureModel:
         # weights to zero or narrow finite float64 weights to float32. EM sees
         # one padded upload. The count guards were applied to exactly the rows
         # EM will see, so the guards and the fitted data agree.
-        X, sw = self._fitted_rows(
-            host_floating(X),
-            None if sample_weight is None else np.asarray(sample_weight),
-        )
+        X, sw = self._fitted_rows(host_floating(X), sample_weight)
 
         best_lower_bound = -jnp.inf
         init_keys = jax.random.split(key, self.n_init)
