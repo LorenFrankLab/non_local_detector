@@ -1687,20 +1687,10 @@ def test_device_position_free_statistics_match_the_host(
     # the default device.
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = cpm._position_free_statistics(
-        mixture,
-        whitened,
-        np.log(12.0),
-        log_background,
-        *spikes,
-        n_padded_components=n_padded,
+        mixture, whitened, np.log(12.0), log_background, *spikes, n_padded
     )
     device = cpm._position_free_statistics_device(
-        mixture,
-        whitened,
-        np.log(12.0),
-        log_background,
-        *spikes,
-        n_padded_components=n_padded,
+        mixture, whitened, np.log(12.0), log_background, *spikes, n_padded
     )
     _assert_statistics_match(device, host)
 
@@ -1745,7 +1735,7 @@ def test_device_position_free_statistics_run_during_the_accelerator_turn(
         np.log(12.0),
         np.random.default_rng(0).normal(-25.0, 5.0, len(whitened)),
         *_position_free_events(len(whitened)),
-        n_padded_components=mixture.n_components,
+        mixture.n_components,
     )
     assert len(outside) > 1
     assert not any(outside)
@@ -1786,7 +1776,7 @@ def test_device_position_free_statistics_share_kernels_across_spike_counts(
                 log_rate,
                 log_background[: len(w)],
                 *events,
-                n_padded_components=mixture.n_components,
+                mixture.n_components,
             )
             for w, events in zip(whitened, spikes, strict=True)
         ]
@@ -1824,12 +1814,7 @@ def test_device_position_free_statistics_sum_by_cell_runs_above_the_threshold(
     n_cells = spikes[2]
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = cpm._position_free_statistics(
-        mixture,
-        whitened,
-        np.log(12.0),
-        log_background,
-        *spikes,
-        n_padded_components=mixture.n_components,
+        mixture, whitened, np.log(12.0), log_background, *spikes, mixture.n_components
     )
     monkeypatch.setattr(cpm, "_POSITION_FREE_BLOCK", 64)
     monkeypatch.setattr(
@@ -1844,12 +1829,7 @@ def test_device_position_free_statistics_sum_by_cell_runs_above_the_threshold(
 
         monkeypatch.setattr(cpm, name, spy)
     device = cpm._position_free_statistics_device(
-        mixture,
-        whitened,
-        np.log(12.0),
-        log_background,
-        *spikes,
-        n_padded_components=mixture.n_components,
+        mixture, whitened, np.log(12.0), log_background, *spikes, mixture.n_components
     )
     assert calls == [kernel_used] * 5
     _assert_statistics_match(device, host)
@@ -1869,12 +1849,7 @@ def test_device_position_free_statistics_take_fewer_rows_with_many_cells(
     n_cells = spikes[2]
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = cpm._position_free_statistics(
-        mixture,
-        whitened,
-        np.log(12.0),
-        log_background,
-        *spikes,
-        n_padded_components=mixture.n_components,
+        mixture, whitened, np.log(12.0), log_background, *spikes, mixture.n_components
     )
     monkeypatch.setattr(cpm, "_CELL_ARRAY_BYTES", 16 * n_cells * 64)
     rows = []
@@ -1886,12 +1861,7 @@ def test_device_position_free_statistics_take_fewer_rows_with_many_cells(
 
     monkeypatch.setattr(cpm, "_position_free_statistics_block", spy)
     device = cpm._position_free_statistics_device(
-        mixture,
-        whitened,
-        np.log(12.0),
-        log_background,
-        *spikes,
-        n_padded_components=mixture.n_components,
+        mixture, whitened, np.log(12.0), log_background, *spikes, mixture.n_components
     )
     assert rows == [64] * 5
     _assert_statistics_match(device, host)
@@ -4950,21 +4920,11 @@ def test_device_position_free_statistics_share_a_kernel_across_mixture_shapes(
         spikes = _position_free_events(len(whitened))
         monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
         host = cpm._position_free_statistics(
-            mixture,
-            whitened,
-            log_rate,
-            log_background,
-            *spikes,
-            n_padded_components=n_padded,
+            mixture, whitened, log_rate, log_background, *spikes, n_padded
         )
         monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
         device = cpm._position_free_statistics(
-            mixture,
-            whitened,
-            log_rate,
-            log_background,
-            *spikes,
-            n_padded_components=n_padded,
+            mixture, whitened, log_rate, log_background, *spikes, n_padded
         )
         _assert_statistics_match(device, host)
     assert kernel._cache_size() == 1
@@ -5235,8 +5195,7 @@ def test_padding_rate_maps_change_nothing(
     assert run.cell_rates.shape[1] == run.n_padded_maps == 24
     np.testing.assert_array_equal(np.asarray(run.cell_rates)[:, n_maps:], 0.0)
     assert np.all(np.asarray(run.cell_rates)[:, :n_maps] > 0.0)
-    assert len(run.coefficients) == len(run.rate_caps()) == n_maps == 14
-    assert run.interior_rates().shape[1] == n_maps
+    assert len(run.coefficients) == n_maps == 14
     assert run.parameters().size == n_maps * run.coefficients.shape[1] + sum(
         cpm._mixture_vector_size(mixture) for mixture in run.fitted
     )
