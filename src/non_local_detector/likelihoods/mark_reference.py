@@ -49,6 +49,10 @@ from non_local_detector.likelihoods.common import (
 # variance stays finite.
 REFERENCE_DEGREES_OF_FREEDOM = 3.0
 
+# Mark values that ``MarkReference.log_density`` evaluates at a time: 256 KiB
+# in float64, which fits in a CPU core's cache.
+_BLOCK_VALUES = 1 << 15
+
 
 @dataclass(frozen=True, eq=False)
 class MarkReference:
@@ -119,25 +123,40 @@ class MarkReference:
         log_density : np.ndarray, shape (n_spikes,)
             Log of the normalized reference density at each mark.
         """
-        marks = np.asarray(marks, dtype=np.float64)
+        marks = np.asarray(marks)
         if marks.ndim != 2 or marks.shape[1] != self.location.shape[0]:
             msg = (
                 f"Marks with {marks.shape[1:]} waveform features do not match a mark "
                 f"reference fitted with {self.location.shape[0]}"
             )
             raise ValidationError(msg)
-        # Standardize on the host in float64 so large waveform offsets do not
-        # lose digits to float32 subtraction.
-        z = (marks - self.location) / self.scale
+        n_spikes, n_features = marks.shape
         nu = self.degrees_of_freedom
+        # Temporaries the size of all the marks would cost more to allocate
+        # than to compute.
+        n_rows = max(2, _BLOCK_VALUES // max(n_features, 1))
+        log1p_sum = np.empty(n_spikes)
+        for start in range(0, n_spikes, n_rows):
+            # A lone last spike is evaluated with the one before it: NumPy
+            # adds the features of a single row of a Fortran-ordered array in
+            # another order, which rounds differently.
+            rows = slice(max(0, min(start, n_spikes - 2)), start + n_rows)
+            # Standardize on the host in float64 so large waveform offsets do
+            # not lose digits to float32 subtraction. The copy is overwritten.
+            z = marks[rows].astype(np.float64)
+            z -= self.location
+            z /= self.scale
+            z *= z
+            z /= nu
+            np.log1p(z, out=z).sum(axis=1, out=log1p_sum[rows])
         log_normalizer = (
             gammaln(0.5 * (nu + 1.0)) - gammaln(0.5 * nu) - 0.5 * np.log(nu * np.pi)
         )
         return cast(
             np.ndarray,
-            z.shape[1] * log_normalizer
+            n_features * log_normalizer
             - np.sum(np.log(self.scale))
-            - 0.5 * (nu + 1.0) * np.sum(np.log1p(z * z / nu), axis=1),
+            - 0.5 * (nu + 1.0) * log1p_sum,
         )
 
 

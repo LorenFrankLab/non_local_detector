@@ -6,9 +6,11 @@ against those states change with the waveform units.
 """
 
 import pickle
+import tracemalloc
 
 import numpy as np
 import pytest
+from scipy.special import gammaln
 from scipy.stats import t as student_t
 
 from non_local_detector import (
@@ -23,6 +25,7 @@ from non_local_detector.likelihoods import (
 )
 from non_local_detector.likelihoods.common import RATE_EPS_HZ
 from non_local_detector.likelihoods.mark_reference import (
+    _BLOCK_VALUES,
     REFERENCE_DEGREES_OF_FREEDOM,
     MarkReference,
     fit_mark_reference,
@@ -542,6 +545,92 @@ def test_mark_reference_parameters_are_read_only():
         reference.location[0] = 1.0
     with pytest.raises(ValueError, match="read-only"):
         reference.scale[0] = 2.0
+
+
+def whole_array_log_density(reference, marks):
+    """``MarkReference.log_density`` with every mark in one float64 expression."""
+    nu = reference.degrees_of_freedom
+    z = (np.asarray(marks, dtype=np.float64) - reference.location) / reference.scale
+    log_normalizer = (
+        gammaln(0.5 * (nu + 1.0)) - gammaln(0.5 * nu) - 0.5 * np.log(nu * np.pi)
+    )
+    return (
+        z.shape[1] * log_normalizer
+        - np.sum(np.log(reference.scale))
+        - 0.5 * (nu + 1.0) * np.sum(np.log1p(z * z / nu), axis=1)
+    )
+
+
+def marks_and_reference(n_spikes, n_features):
+    """Marks about 1000, and a reference whose features differ in scale."""
+    rng = np.random.default_rng(3)
+    marks = 1000.0 + 300.0 * rng.normal(size=(n_spikes, n_features))
+    return marks, MarkReference(
+        np.linspace(900.0, 1100.0, n_features), np.geomspace(1.0, 100.0, n_features)
+    )
+
+
+# Fewer spikes than a block, either side of one block, a lone spike after two
+# blocks, and features so many that a block holds its least, two spikes.
+@pytest.mark.parametrize(
+    ("n_spikes", "n_features"),
+    [
+        *((n, 4) for n in (0, 1, 2, 300)),
+        *((_BLOCK_VALUES + extra, 1) for extra in (-1, 0, 1)),
+        *((_BLOCK_VALUES // 32 + extra, 32) for extra in (-1, 0, 1)),
+        (2 * (_BLOCK_VALUES // 32) + 1, 32),
+        *((n, _BLOCK_VALUES + 1) for n in (1, 2, 3)),
+    ],
+)
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i2", ">f8"])
+@pytest.mark.parametrize("layout", ["C", "F", "strided"])
+def test_log_density_in_blocks_equals_the_whole_array_formula(
+    n_spikes, n_features, dtype, layout
+):
+    """Bit for bit, whatever the marks' dtype and memory layout.
+
+    Every mark passes through the same float64 operations, and each spike's
+    features are added in the same order.
+    """
+    marks, reference = marks_and_reference(n_spikes, n_features)
+    marks = marks.astype(dtype)
+    if layout == "strided":
+        marks = marks.repeat(2, axis=0).repeat(2, axis=1)[::2, ::2]
+    else:
+        marks = np.array(marks, order=layout)
+    before = marks.copy()
+    actual = reference.log_density(marks)
+    assert actual.dtype == np.float64
+    np.testing.assert_array_equal(actual, whole_array_log_density(reference, marks))
+    np.testing.assert_array_equal(marks, before)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_log_density_of_a_non_finite_mark_stays_in_its_spike(value):
+    marks, reference = marks_and_reference(_BLOCK_VALUES // 4 + 10, 4)
+    marks[_BLOCK_VALUES // 4, 1] = value
+    actual = reference.log_density(marks)
+    assert np.flatnonzero(~np.isfinite(actual)).tolist() == [_BLOCK_VALUES // 4]
+    np.testing.assert_array_equal(actual, whole_array_log_density(reference, marks))
+
+
+@pytest.mark.parametrize("shape", [(4,), (3, 5), (0, 5), (2, 4, 1)])
+def test_log_density_rejects_marks_of_another_shape(shape):
+    _, reference = marks_and_reference(1, 4)
+    with pytest.raises(ValidationError, match="do not match a mark reference"):
+        reference.log_density(np.zeros(shape))
+
+
+def test_log_density_holds_a_block_of_marks_not_a_copy_of_them():
+    """Its working memory stays below the marks' size, however many spikes."""
+    marks, reference = marks_and_reference(32 * _BLOCK_VALUES // 4, 4)
+    tracemalloc.start()
+    try:
+        reference.log_density(marks)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < marks.nbytes
 
 
 @pytest.mark.parametrize("bad", [np.nan, -1.0, np.inf])

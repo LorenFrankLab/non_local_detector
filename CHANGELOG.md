@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Clusterless decoding: the background mark density is computed in blocks
+
+- **Changed:** `MarkReference.log_density`, the background density `q(mark)` of every clusterless likelihood and the No-Spike state, now works through the marks in blocks of 32,768 values (1,024 spikes of 32 channels) instead of in temporary arrays the size of all the marks, whose allocation took longer than the arithmetic. The results are bit-identical, whatever the marks' dtype and memory layout.
+  - One electrode of 572,282 spikes on 32 channels takes 14 MB of working memory instead of 440 MB. On the host, 500,000 spikes take 91 ms instead of 207 ms on 32 channels and 30 ms instead of 42 ms on 4; calls of up to 3,000 spikes on 4 channels, and 300 on 32, take about as long as before.
+- Speed (A100, JAX 0.9.0, one fitted model per case, two rounds alternating with main, host load average 17-39), warm `predict` of the whole recording, and the likelihood's share of it:
+  - `clusterless_probe_mixture`: gio053 (one probe shank in 10 channel groups, 4.0 million spikes) 10.1-10.2 → 9.0 s (4.2 → 3.0 s); RS58 16.3-16.5 → 15.1-15.7 s (5.8-5.9 → 4.9-5.1 s); hc3_468 (8 channels) unchanged within its spread.
+  - gio053 with `clusterless_gmm` 11.8-11.9 → 11.3 s (6.1-6.2 → 5.3 s) and with `clusterless_mark_glm` 11.8-12.0 → 11.0 s (6.1-6.2 → 5.1-5.2 s).
+  - Peak host and device memory of a decode or a fit are unchanged: other steps set them. Decoding on 16 CPU cores is unchanged within its spread, as are fits.
+
 ### Track graphs: arms that touch in the 1-D layout need a gap
 
 - **Breaking:** fitting an `Environment` (and so any detector) raises `ConfigurationError` if two consecutive edges `(a, b)` and `(c, d)` of `edge_order` have no gap between them in `edge_spacing` and `b` and `c` are different nodes. `edge_spacing=0` is the default, so most tracks with a branch need `edge_spacing` now: `(1, 2)` then `(1, 3)` puts node 2 next to node 1. A gap under 1% of `place_bin_size` counts as none, as does one that a stored edge `distance` shorter than the distance between its nodes closes. The error says which gaps to add. If you linearize positions yourself, do it again with the new spacing.
