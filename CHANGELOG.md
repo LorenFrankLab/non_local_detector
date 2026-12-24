@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - scikit-learn's warnings about an electrode's k-means can now come before the warnings of an earlier electrode's EM.
   - A running k-means cannot be stopped, so an interrupted fit (Ctrl-C) now returns when the running ones end, or at a second interrupt.
 - **Fixed:** interrupting a `clusterless_mark_glm` or `clusterless_probe_mixture` fit twice while its electrodes' k-means ran on threads could leave the process's BLAS limited to one thread. It is now restored when they end.
+- **Changed:** the minimum threadpoolctl is 3.5 (was 3.0). Older versions do not recognize the OpenBLAS in NumPy's wheels, so limiting BLAS to one thread, which keeps threaded fits reproducible, silently did nothing.
 - Numerics: unchanged for a set `gmm_random_state` (the default). The k-means labels are identical on five recordings of 3 to 32 channels, CPU fits of three of them are bit-identical, and so are GPU fits of all five with XLA's autotuning off. With autotuning, GPU fits vary between processes as before.
 - Speed (one A100, JAX 0.9.0; first fit / refit on another fold in the same process, median of three alternating rounds):
   - gio053 (10 groups of 31-32 channels, 4.0 million spikes): 60.6 / 39.7 → 35.0 / 19.4 s.
