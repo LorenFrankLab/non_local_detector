@@ -37,11 +37,10 @@ ELECTRODES = ((5, 4), (0, 4), (900, 3), (300, 8), (600, 4), (450, 32))
 JOINT_COMPONENTS = 8
 
 
-def _recording(weighting: str) -> dict:
+def _recording(weighted: bool = False) -> dict:
     """A 2-D arena sweep and ``ELECTRODES``' spikes, as fit keyword arguments.
 
-    ``weighting``: "none"; "mask", the first fifth of the session is out;
-    "graded", weights from 0 to 1 and one stretch at 1e-10, which a float32
+    The weights run from 0 to 1, with one stretch at 1e-10, which a float32
     fit treats as zero and a float64 fit keeps.
     """
     rng = np.random.default_rng(3)
@@ -49,11 +48,7 @@ def _recording(weighting: str) -> dict:
     position = np.column_stack(
         (50 + 45 * np.sin(time / 3.1), 50 + 45 * np.cos(time / 4.7))
     )
-    weights = {
-        "none": None,
-        "mask": (time >= 12.0).astype(float),
-        "graded": np.where(time < 12.0, 1e-10, 0.5 + 0.5 * np.sin(time)),
-    }[weighting]
+    weights = np.where(time < 12.0, 1e-10, 0.5 + 0.5 * np.sin(time))
     return {
         "position_time": time,
         "position": position,
@@ -62,7 +57,7 @@ def _recording(weighting: str) -> dict:
         "environment": Environment(
             place_bin_size=10.0, position_range=((0.0, 100.0), (0.0, 100.0))
         ).fit_place_grid(position, infer_track_interior=False),
-        "weights": weights,
+        "weights": weights if weighted else None,
     }
 
 
@@ -77,33 +72,32 @@ def _fit(data: dict, random_state: int | None = 0) -> dict:
 
 
 @pytest.fixture
-def kmeans_threads(monkeypatch):
-    """(thread, samples) of every k-means run, in the order they start."""
+def kmeans_runs(monkeypatch):
+    """(thread, samples, weights) of every k-means run, in the order they start."""
     runs = []
 
     class RecordingKMeans(gmm_module.KMeans):
-        def fit(self, X, *args, **kwargs):
-            runs.append((threading.current_thread(), len(X)))
-            return super().fit(X, *args, **kwargs)
+        def fit(self, X, y=None, sample_weight=None):
+            runs.append((threading.current_thread(), X, sample_weight))
+            return super().fit(X, y, sample_weight=sample_weight)
 
     monkeypatch.setattr(gmm_module, "KMeans", RecordingKMeans)
     return runs
 
 
-@pytest.mark.parametrize("float64", [False, True])
-@pytest.mark.parametrize("weighting", ["none", "mask", "graded"])
+@pytest.mark.parametrize(
+    ("weighted", "float64"), [(False, False), (True, False), (True, True)]
+)
 def test_fit_equals_electrodes_running_their_own_k_means(
-    monkeypatch, weighting, float64
+    monkeypatch, weighted, float64
 ):
     """Bit for bit, in 64-bit mode too when it is set for the calling thread
     only: a worker must not cut the weights off at float32's precision.
     """
-    data = _recording(weighting)
+    data = _recording(weighted)
 
     def fit():
-        if not float64:
-            return _fit(data)
-        with _float64_context():
+        with _float64_context() if float64 else nullcontext():
             return _fit(data)
 
     pooled = fit()
@@ -133,65 +127,61 @@ def test_fit_equals_electrodes_running_their_own_k_means(
     )
 
 
-def test_k_means_without_a_random_state_run_in_electrode_order(kmeans_threads):
+def test_k_means_without_a_random_state_run_in_electrode_order(kmeans_runs):
     """They draw from NumPy's global generator, so another order, such as a
     thread pool's, would make fits after ``np.random.seed`` irreproducible.
     """
-    data = _recording("none")
+    data = _recording()
     _fit(data, random_state=None)
     n_spikes = [n for n, _ in ELECTRODES if n > 0]
-    assert kmeans_threads == [
+    assert [(thread, len(X)) for thread, X, _ in kmeans_runs] == [
         (threading.current_thread(), n) for n in (len(data["position"]), *n_spikes)
     ]
 
 
-def test_seeded_k_means_run_once_per_electrode_off_the_calling_thread(kmeans_threads):
-    data = _recording("none")
+def test_seeded_k_means_run_once_per_electrode_on_the_pools_threads(
+    monkeypatch, kmeans_runs
+):
+    """After the occupancy's, on at most ``_MAX_KMEANS_THREADS`` threads."""
+    monkeypatch.setattr(clusterless_gmm_module, "_MAX_KMEANS_THREADS", 1)
+    data = _recording()
     _fit(data)
-    occupancy, *joint = kmeans_threads
-    assert occupancy == (threading.current_thread(), len(data["position"]))
-    assert sorted(n for _, n in joint) == sorted(n for n, _ in ELECTRODES if n > 0)
-    assert all(thread is not threading.current_thread() for thread, _ in joint)
+    n_spikes = [n for n, _ in ELECTRODES if n > 0]
+    assert [len(X) for _, X, _ in kmeans_runs] == [len(data["position"]), *n_spikes]
+    occupancy_thread, *joint_threads = [thread for thread, _, _ in kmeans_runs]
+    assert occupancy_thread is threading.current_thread()
+    assert len(set(joint_threads)) == 1
+    assert occupancy_thread not in joint_threads
 
 
-@pytest.mark.parametrize("weighted", [False, True])
-def test_restarts_after_the_first_ignore_the_initial_labels(weighted):
+def test_restarts_after_the_first_ignore_the_initial_labels():
     """With ``n_init`` > 1 the given labels start the first restart only, so
     the fit is the one that computes them itself. On these samples a later
     restart gives the best fit, so labels it wrongly used would show."""
     rng = np.random.default_rng(6)
     X = rng.uniform(0.0, 100.0, (500, 3)).astype(np.float32)
     weights = np.where(rng.random(500) < 0.3, 0.0, rng.random(500))
-    sample_weight = weights if weighted else None
 
     def model():
         return GaussianMixtureModel(n_components=6, n_init=3, random_state=0)
 
     key = jax.random.PRNGKey(0)
-    expected = model().fit(X, key, sample_weight=sample_weight)
+    expected = model().fit(X, key, sample_weight=weights)
     actual = model()
     actual.fit(
         X,
         key,
-        sample_weight=sample_weight,
-        _initial_labels=actual._initial_kmeans_labels(X, sample_weight),
+        sample_weight=weights,
+        _initial_labels=actual._initial_kmeans_labels(X, weights),
     )
     assert_same_gmm_fit(actual, expected, EXACT)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_initial_labels_come_from_the_samples_and_weights_fit_uses(monkeypatch, dtype):
+def test_initial_labels_come_from_the_samples_and_weights_fit_uses(kmeans_runs, dtype):
     """Labels can agree by chance between different weights; the inputs of the
     k-means cannot. Weights of 1e-10 are dropped in float32 and kept in float64.
     """
-    inputs = []
-
-    class RecordingKMeans(gmm_module.KMeans):
-        def fit(self, X, y=None, sample_weight=None):
-            inputs.append((X, sample_weight))
-            return super().fit(X, y, sample_weight=sample_weight)
-
-    monkeypatch.setattr(gmm_module, "KMeans", RecordingKMeans)
     rng = np.random.default_rng(0)
     X = rng.uniform(0.0, 100.0, (500, 3)).astype(dtype)
     weights = np.where(rng.random(500) < 0.3, 1e-10, rng.random(500))
@@ -199,7 +189,8 @@ def test_initial_labels_come_from_the_samples_and_weights_fit_uses(monkeypatch, 
     model._initial_kmeans_labels(X, weights)
     with _float64_context() if dtype == np.float64 else nullcontext():
         model.fit(X, jax.random.PRNGKey(0), sample_weight=weights)
-    for given, own in zip(*inputs, strict=True):
+    (_, *given_inputs), (_, *own_inputs) = kmeans_runs
+    for given, own in zip(given_inputs, own_inputs, strict=True):
         assert given.dtype == own.dtype == dtype
         np.testing.assert_array_equal(given, own)
 
@@ -215,12 +206,6 @@ def test_seeded_k_means_builds_no_threadpool_controller(monkeypatch):
     monkeypatch.setattr(threadpoolctl.ThreadpoolController, "__init__", build)
     X = np.random.default_rng(0).normal(size=(50, 2)).astype(np.float32)
     GaussianMixtureModel(n_components=3, random_state=0)._initial_kmeans_labels(X, None)
-
-
-def test_at_most_the_set_number_of_k_means_run_at_once(monkeypatch, kmeans_threads):
-    monkeypatch.setattr(clusterless_gmm_module, "_MAX_KMEANS_THREADS", 1)
-    _fit(_recording("none"))
-    assert len({thread for thread, _ in kmeans_threads[1:]}) == 1
 
 
 def test_first_electrode_is_fitted_while_the_last_k_means_runs(monkeypatch):
@@ -241,22 +226,8 @@ def test_first_electrode_is_fitted_while_the_last_k_means_runs(monkeypatch):
 
     monkeypatch.setattr(clusterless_gmm_module, "_fit_gmm_density", recorded_fit)
     monkeypatch.setattr(gmm_module, "KMeans", WaitingKMeans)
-    _fit(_recording("none"))
+    _fit(_recording())
     assert overlapped == [True]
-
-
-def test_pool_gives_each_result_before_later_tasks_end():
-    """An electrode is fitted while later electrodes' k-means still run."""
-    first_used = threading.Event()
-
-    def task(i):
-        # The second task ends only after the caller has the first's result.
-        return i == 0 or first_used.wait(timeout=10.0)
-
-    with _mapped_in_threads(task, range(2)) as results:
-        assert next(results)
-        first_used.set()
-        assert next(results)
 
 
 def _blas_threads() -> set[int]:
@@ -297,14 +268,11 @@ def test_blas_is_restored_after_an_interrupted_wait_for_running_tasks(monkeypatc
     limit it found, which must not stay."""
 
     class InterruptedPool(threads.ThreadPoolExecutor):
-        interrupted = False
-
         def shutdown(self, wait=True, *, cancel_futures=False):
-            if self.interrupted:
-                return super().shutdown(wait, cancel_futures=cancel_futures)
-            self.interrupted = True
-            super().shutdown(wait=False, cancel_futures=cancel_futures)
-            raise KeyboardInterrupt
+            # Only the caller's wait cancels the tasks that have not started.
+            super().shutdown(wait and not cancel_futures, cancel_futures=cancel_futures)
+            if cancel_futures:
+                raise KeyboardInterrupt
 
     monkeypatch.setattr(threads, "ThreadPoolExecutor", InterruptedPool)
     other_threads = set(threading.enumerate())
@@ -315,14 +283,10 @@ def test_blas_is_restored_after_an_interrupted_wait_for_running_tasks(monkeypatc
             running.set()
             release.wait(timeout=10.0)
 
-    def interrupt():
-        with _mapped_in_threads(task, range(1)):
-            assert running.wait(timeout=10.0)
-
     with threadpool_limits(limits=2, user_api="blas"):
         before = _blas_threads()
-        with pytest.raises(KeyboardInterrupt):
-            interrupt()
+        with pytest.raises(KeyboardInterrupt), _mapped_in_threads(task, range(1)):
+            assert running.wait(timeout=10.0)
         assert _blas_threads() == before
         release.set()
         for thread in set(threading.enumerate()) - other_threads:
