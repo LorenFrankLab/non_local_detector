@@ -555,7 +555,7 @@ def test_all_positive_weights_do_not_copy_gmm_samples(monkeypatch):
     weights = np.linspace(0.1, 1.0, samples.shape[0])
     captured = {}
 
-    def capture_fit(model, X, key, sample_weight=None, *, min_padded_samples=0):
+    def capture_fit(model, X, key, sample_weight=None, **kwargs):
         captured["samples"] = X
         captured["weights"] = sample_weight
         return model

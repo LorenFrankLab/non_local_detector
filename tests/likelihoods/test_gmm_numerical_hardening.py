@@ -424,7 +424,7 @@ def test_weighted_objective_and_restart_selection_use_pre_m_step_parameters(
     model = GaussianMixtureModel(n_components=2, n_init=2, max_iter=1)
     initial_means = [np.array([-1.0, 0.0]), np.array([1.0, 3.0])]
 
-    def initialize(X, key, sample_weight=None, init_index=0, *, em_inputs):
+    def initialize(X, key, sample_weight=None, init_index=0, *, em_inputs, labels=None):
         return (
             jnp.full(2, 0.5),
             jnp.asarray(initial_means[init_index][:, None]),

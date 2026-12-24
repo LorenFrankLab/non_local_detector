@@ -34,7 +34,7 @@ dependencies = [
     "networkx >=3.4",
     "xarray >=2024.11",
     "scikit-learn >=1.6",
-    "threadpoolctl >=3.0",
+    "threadpoolctl >=3.5",
     # 0.5.6 is the first release without pandas is_categorical_dtype warnings.
     "patsy >=0.5.6",
     "tqdm >=4.60",

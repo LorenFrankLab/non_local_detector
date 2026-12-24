@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Clusterless GMM: the electrodes' k-means run on threads
+
+- **Changed:** fitting a `clusterless_gmm` encoding model started each electrode's EM from a scikit-learn k-means that ran on one core while the device waited: 26-30 s of a 39-45 s refit of a Neuropixels probe split into 10 groups of 31-32 channels, or of 12 shanks of 8 channels. Up to four electrodes' k-means now run at once (BLAS single-threaded meanwhile), and EM fits the electrodes in order as their labels arrive.
+  - More threads were not faster: scikit-learn's k-means++ seeding, about a fifth of the k-means time, hardly overlaps on threads.
+  - With `gmm_random_state=None` k-means draws from NumPy's global generator, so those fits still run one electrode at a time and `np.random.seed` still reproduces them. The occupancy fit and direct use of `GaussianMixtureModel` are unchanged.
+  - scikit-learn's warnings about an electrode's k-means can now come before the warnings of an earlier electrode's EM.
+  - A running k-means cannot be stopped, so an interrupted fit (Ctrl-C) now returns when the running ones end, or at a second interrupt.
+- **Fixed:** interrupting a `clusterless_mark_glm` or `clusterless_probe_mixture` fit twice while its electrodes' k-means ran on threads could leave the process's BLAS limited to one thread. It is now restored when they end.
+- **Changed:** the minimum threadpoolctl is 3.5 (was 3.0). Older versions do not recognize the OpenBLAS in NumPy's wheels, so limiting BLAS to one thread, which keeps threaded fits reproducible, silently did nothing.
+- Numerics: unchanged for a set `gmm_random_state` (the default). The k-means labels are identical on five recordings of 3 to 32 channels, CPU fits of three of them are bit-identical, and so are GPU fits of all five with XLA's autotuning off. With autotuning, GPU fits vary between processes as before.
+- Speed (one A100, JAX 0.9.0; first fit / refit on another fold in the same process, median of three alternating rounds):
+  - gio053 (10 groups of 31-32 channels, 4.0 million spikes): 60.6 / 39.7 → 35.0 / 19.4 s.
+  - hc3_468 (12 shanks of 8 channels, 3.5 million): 54.2 / 44.7 → 32.8 / 21.2 s.
+  - RS58 (11 shanks of 26-32 channels, 1.0 million): 36.2 / 26.1 → 24.8 / 14.4 s.
+  - hc3_269 (12 shanks of 4-8 channels, 1.1 million): 20.9 / 10.3 → 15.8 / 6.5 s.
+  - wilbur (12 tetrodes, 0.24 million): 14.2 / 8.3 → 13.7 / 8.0 s, within the spread between rounds.
+- Memory: device peaks are unchanged. On these recordings the host's peak is up to 0.25 GB higher in a refit and up to 0.2 GB higher in a predict in the same process: each running k-means holds a copy of its electrode's spikes, and a second one if zero weights drop some of them, and the allocator keeps some of the memory the threads freed (it does not grow with further fits).
+- CPU: fits are no slower, with 96 or 8 cores, for 64 simulated tetrodes, one electrode, or hc3_269.
+
 ### Track graphs: arms that touch in the 1-D layout need a gap
 
 - **Breaking:** fitting an `Environment` (and so any detector) raises `ConfigurationError` if two consecutive edges `(a, b)` and `(c, d)` of `edge_order` have no gap between them in `edge_spacing` and `b` and `c` are different nodes. `edge_spacing=0` is the default, so most tracks with a branch need `edge_spacing` now: `(1, 2)` then `(1, 3)` puts node 2 next to node 1. A gap under 1% of `place_bin_size` counts as none, as does one that a stored edge `distance` shorter than the distance between its nodes closes. The error says which gaps to add. If you linearize positions yourself, do it again with the new spacing.
