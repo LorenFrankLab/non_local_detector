@@ -12,6 +12,23 @@ import jax
 from threadpoolctl import threadpool_limits
 
 
+def _threadpool_controller() -> Any:
+    """Return the threadpoolctl controller scikit-learn caches, built if needed.
+
+    On a pool's threads, limit k-means's OpenMP threads through it:
+    ``threadpool_limits`` would build a new controller, which can deadlock
+    there (see ``_mapped_in_threads``).
+    """
+    # Private, but scikit-learn has no public way to reach it. Imported here so
+    # that its removal breaks only the fits that use it, not importing the
+    # package.
+    from sklearn.utils.parallel import (  # type: ignore[import-untyped]
+        _get_threadpool_controller,
+    )
+
+    return _get_threadpool_controller()
+
+
 @contextmanager
 def _mapped_in_threads(
     function: Any, *iterables: Sequence[Any], max_workers: int | None = None
@@ -26,7 +43,10 @@ def _mapped_in_threads(
     For independent per-electrode NumPy work, which mostly runs outside the
     GIL, so the electrodes overlap. Each task runs under the caller's
     ``jax.default_device``, which is thread-local, so its JAX work goes where
-    the caller's does.
+    the caller's does; a 64-bit mode set for the calling thread only does not
+    reach it. If the caller uses an accelerator inside the context, the tasks
+    must not: on a GPU, device work from two threads can fail (see
+    ``_accelerator_turn`` in ``clusterless_mark_glm.py``).
 
     BLAS runs single-threaded inside the context, for the caller too, and is
     restored afterwards. There are two reasons. Concurrent calls share
@@ -53,14 +73,7 @@ def _mapped_in_threads(
         if hasattr(os, "sched_getaffinity")
         else os.cpu_count() or 1
     )
-    # Private, but scikit-learn has no public way to build the controller it
-    # caches. Imported here so that its removal breaks only threaded fits,
-    # not importing the package.
-    from sklearn.utils.parallel import (  # type: ignore[import-untyped]
-        _get_threadpool_controller,
-    )
-
-    _get_threadpool_controller()
+    _threadpool_controller()
     device = jax.config.jax_default_device  # type: ignore[attr-defined]  # config option registered dynamically by JAX
 
     def call(args: tuple[Any, ...]) -> Any:

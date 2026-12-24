@@ -27,6 +27,7 @@ from non_local_detector._jax_typing import finfo
 from non_local_detector._warnings import user_stacklevel
 from non_local_detector.exceptions import NumericalWarning
 from non_local_detector.likelihoods.common import (
+    _threadpool_controller,
     host_floating,
     pad_rows,
     padded_sample_count,
@@ -1262,8 +1263,8 @@ class GaussianMixtureModel:
         # here for a clear message; otherwise NaN/Inf surfaces either as an
         # opaque sklearn KMeans ValueError or as a NaN lower bound misreported
         # as a singular covariance.
-        # A per-row flag, not a gathered copy of X, so a partly de-weighted fit
-        # does not copy the kept rows twice (``fit`` gathers them once).
+        # A per-row flag, not a gathered copy of X, so this check adds
+        # no copy of the kept rows to the one ``_fitted_rows`` makes.
         if keep is None:
             all_finite = bool(np.all(np.isfinite(X)))
         else:
@@ -1346,8 +1347,9 @@ class GaussianMixtureModel:
         """
         Validate the inputs and return the rows and weights ``fit`` trains on.
 
-        Nothing here depends on JAX's 64-bit setting, which is thread-local, so
-        a worker thread selects the rows the caller's thread does.
+        Nothing here depends on JAX's 64-bit setting, which a caller can set for
+        its own thread only, so a worker thread selects the rows the caller's
+        thread does.
 
         Parameters
         ----------
@@ -1702,19 +1704,10 @@ class GaussianMixtureModel:
         -------
         labels : np.ndarray, shape (n_samples,)
         """
-        # Private, but scikit-learn has no public way to reach the threadpoolctl
-        # controller it caches. ``threadpool_limits`` would build a new one,
-        # which can deadlock on a thread pool (see ``_map_in_threads``).
-        # Imported here so that its removal breaks only these fits, not
-        # importing the package.
-        from sklearn.utils.parallel import (  # type: ignore[import-untyped]
-            _get_threadpool_controller,
-        )
-
         single_thread = (
             nullcontext()
             if seed is None
-            else _get_threadpool_controller().limit(limits=1, user_api="openmp")
+            else _threadpool_controller().limit(limits=1, user_api="openmp")
         )
         with single_thread:
             km = KMeans(

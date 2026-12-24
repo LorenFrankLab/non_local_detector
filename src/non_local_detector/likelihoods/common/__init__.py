@@ -148,6 +148,7 @@ from non_local_detector.likelihoods.common.spike_rows import (
 from non_local_detector.likelihoods.common.threads import (
     _map_in_threads,
     _mapped_in_threads,
+    _threadpool_controller,
 )
 from non_local_detector.likelihoods.common.validation import (
     as_array,
@@ -221,6 +222,7 @@ __all__ = [
     "_segment_totals",
     "_segmented_inclusive_sum",
     "_spikes_are_ascending",
+    "_threadpool_controller",
     "_tiled_kde_rows",
     "_traced_block_log_kde",
     "_traced_blocks",

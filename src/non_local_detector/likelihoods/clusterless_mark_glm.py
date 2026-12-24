@@ -83,6 +83,8 @@ from non_local_detector.likelihoods.common import (
     LOG_RATE_EPS_HZ,
     SpikeBlocks,
     SpikeTimeOrder,
+    _map_in_threads,
+    _threadpool_controller,
     as_array,
     as_arrays,
     environment_grid_fingerprint,
@@ -106,9 +108,6 @@ from non_local_detector.likelihoods.common import (
     validate_spike_feature_pair,
     weighted_mean_rate,
 )
-
-# Under its own name again, so the probe mixture can import it from here.
-from non_local_detector.likelihoods.common import _map_in_threads as _map_in_threads
 from non_local_detector.likelihoods.encoding_model import ClusterlessEncodingModel
 from non_local_detector.likelihoods.gmm import estimate_log_gaussian_prob
 from non_local_detector.likelihoods.mark_reference import (
@@ -831,21 +830,13 @@ def fit_mark_mixture(
     n_components = min(n_components, n_spikes)
     n_compiled = _compiled_size(n_components, shared_n_components)
     n_padded_features = _compiled_size(n_features, shared_n_features)
-    # Private, but scikit-learn has no public way to reach the threadpoolctl
-    # controller it caches (``_map_in_threads`` builds it before its threads
-    # start). Imported here so that its removal breaks only mark fits, not
-    # importing the package.
-    from sklearn.utils.parallel import (  # type: ignore[import-untyped]
-        _get_threadpool_controller,
-    )
-
     # One OpenMP thread, so the clusters do not depend on the machine's core
     # count: k-means adds its threads' partial sums in an order that depends
     # on their number, which changes its centres by float rounding and, where
     # ties decide the assignments, its clusters. The limit is the calling
     # thread's only, and it keeps fits on a thread pool from each starting one
     # OpenMP thread per core.
-    with _get_threadpool_controller().limit(limits=1, user_api="openmp"):
+    with _threadpool_controller().limit(limits=1, user_api="openmp"):
         labels = (
             KMeans(n_clusters=n_components, n_init=1, random_state=random_state)
             .fit(marks)

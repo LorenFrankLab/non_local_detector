@@ -119,11 +119,11 @@ DEFAULT_GMM_REG_COVAR = 1.0
 _ACCELERATOR_SHARED_FIT_MAX_ROWS = 2**17
 
 # Joint fits' k-means run at once. scikit-learn's k-means iterations overlap on
-# threads, but its k-means++ seeding, about a fifth of the time, hardly does:
-# eight 200,000-spike seedings with 9 features took 8.4 s on 8 threads and
-# 6.3 s in turn, competing for the interpreter lock, which the calling
-# thread's EM needs too. Of 4, 8 and one thread per electrode, 4 gave the
-# fastest fits of three recordings, or tied.
+# threads, but its k-means++ seeding, about a fifth of the time, holds the
+# interpreter lock, which the calling thread's EM needs too: eight 200,000-spike
+# seedings with 9 features took 8.4 s on 8 threads and 6.3 s in turn. Of 4, 8
+# and one thread per electrode, 4 gave the fastest fits of three recordings, or
+# tied.
 _MAX_KMEANS_THREADS = 4
 
 # ---------------------------------------------------------------------
@@ -138,6 +138,7 @@ class _JointFit(NamedTuple):
     samples: np.ndarray  # (n_spikes, n_position_dims + n_features)
     sample_weight: np.ndarray | None  # (n_spikes,)
     n_spikes: int  # effective (positive-weight) spike count
+    n_components: int
     n_position_dims: int
 
 
@@ -875,24 +876,22 @@ def _fit_gmm_density(
 
 
 def _initial_joint_labels(
-    joint_fits: Sequence[_JointFit],
-    n_components: Sequence[int],
-    random_state: int | None,
+    joint_fits: Sequence[_JointFit], random_state: int | None
 ) -> AbstractContextManager[Iterable[np.ndarray | None]]:
     """Run the k-means that starts each joint fit on a thread pool.
 
     k-means runs on the host, on one core per electrode, and with EM on an
-    accelerator takes most of a refit. At most ``_MAX_KMEANS_THREADS`` run at
-    once. The pool returns only the labels: each electrode's responsibilities
-    are still built and uploaded when it is its turn to be fitted, one
-    electrode at a time.
+    accelerator takes up to two thirds of a refit. At most
+    ``_MAX_KMEANS_THREADS`` run at once. The pool returns only the labels: each
+    electrode's responsibilities are still built and uploaded when it is its
+    turn to be fitted, one electrode at a time. The tasks must stay off the
+    device, which the calling thread's EM uses meanwhile (see
+    ``_mapped_in_threads``).
 
     Parameters
     ----------
     joint_fits : sequence of _JointFit, length n_fits
-        The fits' samples and weights.
-    n_components : sequence of int, length n_fits
-        Their component counts.
+        The fits' samples, weights and component counts.
     random_state : int or None
         Their random state. Without one, k-means draws from NumPy's global
         generator, and the order in which threads draw from it varies; each
@@ -907,13 +906,14 @@ def _initial_joint_labels(
     """
     if random_state is None:
         return nullcontext([None] * len(joint_fits))
-    # The labels depend on no other setting of the fits.
+    # ``_fit_gmm_density`` sets ``init_params``, ``kmeans_init`` and
+    # ``kmeans_n_init`` to the class defaults this relies on; the fits' other
+    # settings do not affect the labels.
     return _mapped_in_threads(
-        lambda joint_fit, k: GaussianMixtureModel(
-            n_components=k, random_state=random_state
+        lambda joint_fit: GaussianMixtureModel(
+            n_components=joint_fit.n_components, random_state=random_state
         )._initial_kmeans_labels(joint_fit.samples, joint_fit.sample_weight),
         joint_fits,
-        n_components,
         max_workers=_MAX_KMEANS_THREADS,
     )
 
@@ -1107,7 +1107,9 @@ def fit_clusterless_gmm_encoding_model(
     gmm_covariance_type_joint : {"full", "tied", "diag", "spherical"}, default="full"
         Covariance type for joint GMM. Options: "full", "tied", "diag", "spherical".
     gmm_random_state : int | None, default=0
-        Random state for reproducibility.
+        Seed of every fit's k-means initialization. With None, k-means draws
+        from NumPy's global generator and runs one electrode at a time, which
+        is slower for large recordings.
     gmm_reg_covar : float, default=1.0
         Nonnegative covariance regularization used by the occupancy and joint
         GMMs, added to each covariance diagonal in squared feature units
@@ -1338,6 +1340,7 @@ def fit_clusterless_gmm_encoding_model(
                 joint_samples,
                 elect_sample_weight,
                 n_joint_spikes,
+                n_joint_components,
                 enc_pos.shape[1],
             )
         )
@@ -1348,12 +1351,9 @@ def fit_clusterless_gmm_encoding_model(
         max_rows=_ACCELERATOR_SHARED_FIT_MAX_ROWS,
     )
 
-    # Fit per-electrode models, each while the later electrodes' k-means run
-    with _initial_joint_labels(
-        joint_fits,
-        [effective_joint_components[fit.electrode] for fit in joint_fits],
-        gmm_random_state,
-    ) as initial_labels:
+    # Fit per-electrode models; with a random state, the later electrodes'
+    # k-means run meanwhile.
+    with _initial_joint_labels(joint_fits, gmm_random_state) as initial_labels:
         for joint_fit, labels in zip(
             tqdm(
                 joint_fits,
@@ -1369,7 +1369,7 @@ def fit_clusterless_gmm_encoding_model(
             joint_gmm = _fit_gmm_density(
                 X=joint_fit.samples,
                 weights=joint_fit.sample_weight,
-                n_components=effective_joint_components[electrode],
+                n_components=joint_fit.n_components,
                 random_state=gmm_random_state,
                 covariance_type=gmm_covariance_type_joint,
                 reg_covar=gmm_reg_covar,

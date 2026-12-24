@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Clusterless GMM: the electrodes' k-means run on threads
 
-- **Changed:** fitting a `clusterless_gmm` encoding model started each electrode's EM from a scikit-learn k-means that ran on one core while the device waited: 26-30 s of a 40-45 s refit of a 10-shank Neuropixels probe or of 12 shanks of 8 channels. Up to four electrodes' k-means now run at once, and EM fits the electrodes in order as their labels arrive.
+- **Changed:** fitting a `clusterless_gmm` encoding model started each electrode's EM from a scikit-learn k-means that ran on one core while the device waited: 26-30 s of a 39-45 s refit of a Neuropixels probe split into 10 groups of 31-32 channels, or of 12 shanks of 8 channels. Up to four electrodes' k-means now run at once (BLAS single-threaded meanwhile), and EM fits the electrodes in order as their labels arrive.
   - More threads were not faster: scikit-learn's k-means++ seeding, about a fifth of the k-means time, hardly overlaps on threads.
   - With `gmm_random_state=None` k-means draws from NumPy's global generator, so those fits still run one electrode at a time and `np.random.seed` still reproduces them. The occupancy fit and direct use of `GaussianMixtureModel` are unchanged.
   - scikit-learn's warnings about an electrode's k-means can now come before the warnings of an earlier electrode's EM.
@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - RS58 (11 shanks of 26-32 channels, 1.0 million): 36.2 / 26.1 → 24.8 / 14.4 s.
   - hc3_269 (12 shanks of 4-8 channels, 1.1 million): 20.9 / 10.3 → 15.8 / 6.5 s.
   - wilbur (12 tetrodes, 0.24 million): 14.2 / 8.3 → 13.7 / 8.0 s, within the spread between rounds.
-- Memory: device peaks are unchanged. The host's peak during a refit is up to 0.2 GB higher (gio053 3.95 against 3.73 GB): each running k-means holds a copy of its electrode's spikes.
+- Memory: device peaks are unchanged. On these recordings the host's peak is up to 0.25 GB higher in a refit and up to 0.2 GB higher in a predict in the same process: each running k-means holds a copy of its electrode's spikes, and a second one if zero weights drop some of them.
 - CPU: fits are no slower, with 96 or 8 cores, for 64 simulated tetrodes, one electrode, or hc3_269.
 
 ### Track graphs: arms that touch in the 1-D layout need a gap
