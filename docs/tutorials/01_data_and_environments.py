@@ -592,7 +592,7 @@ plt.show()
 # `(1, 2)` and `(1, 4)` do here.
 #
 # A gap narrower than a bin gives a warning, because samples at the end of one
-# edge can then be binned on the other. And anything that smooths in 1-D, like a
+# edge can then be binned on the other if its bins are narrower. And anything that smooths in 1-D, like a
 # kernel density estimate of a place field, leaks firing across a narrow gap.
 # Make each gap several times wider than that smoothing (the `position_std` of a
 # KDE encoding model, about 3.5 cm by default).

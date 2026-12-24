@@ -25,8 +25,8 @@ PLACE_BIN_SIZE = 4.0
 NEAREST_BIN_DISTANCE_RTOL = 0.1
 
 
-def _environment(edge_order, edge_spacing, node_type=float):
-    track_graph = make_track_graph(np.array(NODES, node_type), EDGES)
+def _environment(edge_order, edge_spacing, node_type=float, scale=1):
+    track_graph = make_track_graph(scale * np.array(NODES, node_type), EDGES)
     # Only the part of the track that ``edge_order`` lays out.
     track_graph = nx.Graph(track_graph.edge_subgraph(edge_order))
     return Environment(
@@ -89,11 +89,12 @@ def test_touching_edges_that_do_not_meet_are_refused(
 
 
 def test_the_suggested_spacing_has_a_gap_only_where_it_is_needed():
-    """Gaps already given stay, and every pair that touches gets one."""
-    environment = _environment([(0, 1), (1, 2), (1, 3)], [0.0, 0.0])
-
-    with pytest.raises(ConfigurationError, match=r"edge_spacing=\[0\.0, gap\]"):
-        environment.fit_place_grid()
+    """Gaps already given stay, unless they are too small to be one."""
+    for given, suggested in ((0.0, "0.0"), (3.0, "3.0"), (1e-9, "0.0")):
+        environment = _environment([(0, 1), (1, 2), (1, 3)], [given, 0.0])
+        with pytest.raises(ConfigurationError) as error:
+            environment.fit_place_grid()
+        assert f"edge_spacing=[{suggested}, gap]" in str(error.value)
 
 
 @pytest.mark.parametrize("node_type", [np.float32, np.float64])
@@ -109,6 +110,16 @@ def test_a_gap_that_rounding_or_merged_bin_edges_would_close_is_none(
         ).fit_place_grid()
 
 
+def test_a_gap_below_the_resolution_of_the_layout_is_none():
+    """Float32 positions 1000 along the track are 6e-5 apart, so the end of one
+    edge and the start of the next are equal."""
+    edge_order = [(0, 1), (1, 2), (1, 3)]
+    with pytest.raises(ConfigurationError, match=r"\(1, 2\) and \(1, 3\)"):
+        _environment(edge_order, [0.0, 1e-5], np.float32, scale=25).fit_place_grid()
+    with pytest.warns(ParameterWarning, match="narrower"):
+        _environment(edge_order, [0.0, 1e-5], np.float64, scale=25).fit_place_grid()
+
+
 def test_a_refused_layout_leaves_the_fitted_grid():
     environment = _environment([(0, 1), (1, 2), (1, 3)], [0.0, 15.0]).fit_place_grid()
     grid = environment.place_grid_
@@ -121,9 +132,10 @@ def test_a_refused_layout_leaves_the_fitted_grid():
     assert environment.place_grid_ is grid
 
 
-def test_a_gap_narrower_than_a_bin_warns():
+@pytest.mark.parametrize("gap", [0.1, 0.9 * PLACE_BIN_SIZE])
+def test_a_gap_narrower_than_a_bin_warns(gap):
     with pytest.warns(ParameterWarning, match=r"\(1, 2\) and \(1, 3\).*narrower"):
-        _environment([(0, 1), (1, 2), (1, 3)], [0.0, 1.5]).fit_place_grid()
+        _environment([(0, 1), (1, 2), (1, 3)], [0.0, gap]).fit_place_grid()
 
 
 def test_a_narrow_gap_between_edges_that_meet_does_not_warn():

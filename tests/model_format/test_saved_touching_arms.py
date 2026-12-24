@@ -71,6 +71,9 @@ def test_a_saved_model_decodes_as_when_saved_and_warns_once(
     np.testing.assert_allclose(posterior, saved["posterior"], **FLOAT32_ROUNDING)
     # Not a second time: warnings are errors here.
     _decode(model, saved)
+    # But again in another process.
+    with pytest.warns(CompatibilityWarning, match="saved by a version"):
+        _decode(_pickled(model, tmp_path), saved)
 
 
 def test_an_encoding_refit_of_a_saved_model_is_refused(model, saved):

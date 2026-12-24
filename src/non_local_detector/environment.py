@@ -356,7 +356,7 @@ def _describe_neighbors(neighbors: Sequence[_DisconnectedNeighbors]) -> str:
     """Name the edges and the nodes at their adjacent ends, for a message."""
     n_shown = 3
     described = "; ".join(
-        f"edges {pair.edge} and {pair.following} (nodes {pair.edge[1]!r} and "
+        f"edges {pair.edge} and {pair.following} (at nodes {pair.edge[1]!r} and "
         f"{pair.following[0]!r})"
         for pair in neighbors[:n_shown]
     )
@@ -560,9 +560,9 @@ class Environment:
         only possible where consecutive edges ``(a, b)`` and ``(c, d)`` of
         ``edge_order`` meet: if ``b`` and ``c`` are different nodes,
         :meth:`fit_place_grid` raises ``ConfigurationError`` without a gap and
-        warns if it is narrower than ``place_bin_size``. The likelihoods that
-        smooth along the 1-D layout (the KDE ones and ``clusterless_gmm``)
-        need a gap several times wider than ``position_std``.
+        warns if it is narrower than ``place_bin_size``. The KDE likelihoods
+        and ``clusterless_gmm`` smooth along the 1-D layout and need a gap
+        several times wider than that smoothing (``position_std`` for KDE).
     is_track_interior : np.ndarray or None, optional
         Boolean array defining valid track areas. If None and `infer_track_interior`
         is True, it will be inferred from position data.
@@ -1063,18 +1063,21 @@ class Environment:
         if not touching:
             return
         edge_order, edge_spacing = self._linearization_arguments()
-        suggested = (
-            list(map(str, edge_spacing))
+        spacings = (
+            edge_spacing
             if isinstance(edge_spacing, list)
-            else [str(edge_spacing)] * (len(edge_order) - 1)
+            else [edge_spacing] * (len(edge_order) - 1)
         )
+        suggested = [
+            "0.0" if spacing < _NEGLIGIBLE_GAP else str(spacing) for spacing in spacings
+        ]
         for pair in touching:
             suggested[pair.gap_index] = "gap"
         msg = (
             f"The track graph of environment {self.environment_name!r} is laid out "
             "with different places at the same linear position: "
             f"{_describe_neighbors(touching)} are next to each other with no gap, "
-            "but do not meet there. Samples at the two places cannot be told apart"
+            "but those are different nodes. Samples at the two cannot be told apart"
         )
         raise ConfigurationError(
             msg,
@@ -1083,9 +1086,9 @@ class Environment:
             got=f"edge_spacing={self.edge_spacing!r}",
             hint=f"Leave a gap there, edge_spacing=[{', '.join(suggested)}], or change the "
             "order or direction of the edges. Make the gap at least "
-            f"place_bin_size ({self.place_bin_size}), and several times wider than "
-            "position_std for the likelihoods that smooth along the 1-D layout "
-            "(the KDE ones and clusterless_gmm). Then fit again, with positions "
+            f"place_bin_size ({self.place_bin_size}). The KDE likelihoods and "
+            "clusterless_gmm smooth along the 1-D layout and need a gap several "
+            "times wider than that smoothing (position_std for KDE). Then fit again, with positions "
             "linearized with the new layout if you linearize them yourself.",
         )
 
@@ -1093,7 +1096,8 @@ class Environment:
         """Warn of gaps between edges that do not meet and are narrower than a bin.
 
         A sample at the end of an edge is binned in the gap and goes from there
-        to the nearest bin center, which can be the other edge's.
+        to the nearest bin center. That is the other edge's if its bins are
+        narrower by more than twice the gap.
         """
         narrow = [
             pair
@@ -1103,10 +1107,11 @@ class Environment:
         if narrow:
             warnings.warn(
                 f"In environment {self.environment_name!r}, {_describe_neighbors(narrow)} "
-                "do not meet on the track but have a gap narrower than place_bin_size "
-                f"({self.place_bin_size}) between them in the 1-D layout. Samples at "
-                "the end of one can be binned on the other; use a wider edge_spacing "
-                "there.",
+                "are next to each other in the 1-D layout with a gap narrower than "
+                f"place_bin_size ({self.place_bin_size}), but those are different "
+                "nodes. Samples at the end of one edge can be binned on the other if "
+                "its bins are narrower, and likelihoods that smooth along the layout "
+                "leak across the gap; use a wider edge_spacing there.",
                 ParameterWarning,
                 stacklevel=user_stacklevel(),
             )
@@ -1116,7 +1121,7 @@ class Environment:
 
         A new grid is refused then, so this one was saved by an earlier version.
         """
-        if self.get_cached("warned_touching_edges"):
+        if not self._is_fitted or self.get_cached("warned_touching_edges"):
             return
         touching = self._touching_edges()
         if not touching:
@@ -1125,8 +1130,8 @@ class Environment:
         warnings.warn(
             f"Environment {self.environment_name!r} was saved by a version that "
             "accepted different places at the same linear position: "
-            f"{_describe_neighbors(touching)} touch in the 1-D layout but not on "
-            "the track, so samples at the end of one may count on the other. "
+            f"{_describe_neighbors(touching)} touch in the 1-D layout, but those "
+            "are different nodes, so samples at the end of one may count on the other. "
             "Decoding keeps the layout the model was fitted on; refit it with a gap "
             "in edge_spacing there to correct this.",
             CompatibilityWarning,
