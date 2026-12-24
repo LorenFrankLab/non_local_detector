@@ -22,6 +22,7 @@ from non_local_detector.likelihoods.clusterless_gmm import (
 from non_local_detector.likelihoods.common import (
     _mapped_in_threads,
     _threadpool_controller,
+    threads,
 )
 from non_local_detector.likelihoods.gmm import GaussianMixtureModel
 from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
@@ -288,4 +289,42 @@ def test_pool_left_by_an_exception_waits_for_running_tasks_and_restores_blas():
             fail_after_the_first()
         assert sorted(finished) == sorted(started)
         assert len(started) < 20
+        assert _blas_threads() == before
+
+
+def test_blas_is_restored_after_an_interrupted_wait_for_running_tasks(monkeypatch):
+    """A k-means that outlives the caller's wait puts back the one-thread
+    limit it found, which must not stay."""
+
+    class InterruptedPool(threads.ThreadPoolExecutor):
+        interrupted = False
+
+        def shutdown(self, wait=True, *, cancel_futures=False):
+            if self.interrupted:
+                return super().shutdown(wait, cancel_futures=cancel_futures)
+            self.interrupted = True
+            super().shutdown(wait=False, cancel_futures=cancel_futures)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(threads, "ThreadPoolExecutor", InterruptedPool)
+    other_threads = set(threading.enumerate())
+    running, release = threading.Event(), threading.Event()
+
+    def task(_):
+        with _threadpool_controller().limit(limits=1, user_api="blas"):
+            running.set()
+            release.wait(timeout=10.0)
+
+    def interrupt():
+        with _mapped_in_threads(task, range(1)):
+            assert running.wait(timeout=10.0)
+
+    with threadpool_limits(limits=2, user_api="blas"):
+        before = _blas_threads()
+        with pytest.raises(KeyboardInterrupt):
+            interrupt()
+        assert _blas_threads() == before
+        release.set()
+        for thread in set(threading.enumerate()) - other_threads:
+            thread.join(timeout=10.0)
         assert _blas_threads() == before

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -38,7 +39,9 @@ def _mapped_in_threads(
     Gives an iterator over the results, in the input order, each available as
     soon as its task ends, so the caller can use the first ones while the pool
     works on the others. Leaving the context, also by an exception, drops the
-    tasks that have not started and waits for those that have.
+    tasks that have not started and waits for those that have: a running
+    thread cannot be stopped, so an interrupted fit returns only when its
+    running tasks end, or at a second interrupt.
 
     For independent per-electrode NumPy work, which mostly runs outside the
     GIL, so the electrodes overlap. Each task runs under the caller's
@@ -81,16 +84,26 @@ def _mapped_in_threads(
         with jax.default_device(device):
             return function(*args)
 
-    with (
-        threadpool_limits(limits=1, user_api="blas"),
-        ThreadPoolExecutor(
+    with threadpool_limits(limits=1, user_api="blas") as blas_limit:
+        pool = ThreadPoolExecutor(
             max_workers=max(1, min(len(items), n_cpus, max_workers or n_cpus))
-        ) as pool,
-    ):
+        )
+
+        def restore_blas_after_running_tasks() -> None:
+            pool.shutdown()
+            blas_limit.restore_original_limits()
+
         try:
             yield pool.map(call, items)
         finally:
-            pool.shutdown(cancel_futures=True)
+            try:
+                pool.shutdown(cancel_futures=True)
+            except BaseException:
+                # Interrupted while waiting. A k-means still running will put
+                # back the one-thread limit it found, after the caller's exit
+                # from the limit, so restore BLAS once more when all have ended.
+                threading.Thread(target=restore_blas_after_running_tasks).start()
+                raise
 
 
 def _map_in_threads(
