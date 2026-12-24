@@ -2888,7 +2888,7 @@ def fit_prepared_rate_maps(
     ----------
     prepared : PreparedRateMapBasis
         Basis and position-cell exposure returned by :func:`prepare_rate_map_basis`.
-    cell_event_counts : np.ndarray or jax.Array, shape (n_rows, n_position_cells)
+    cell_event_counts : np.ndarray or jax.Array, shape (n_padded_maps, n_position_cells)
         Weighted soft event counts summed into each position cell, one row
         per map. A JAX array is not read back: the fit rounds it to float32
         and sums each map's total on its device.
@@ -2901,7 +2901,7 @@ def fit_prepared_rate_maps(
     n_maps : int, optional
         Number of maps to fit, by default every row of ``cell_event_counts``.
         The rows past ``n_maps`` are padding, all zero: fits of different
-        numbers of maps with equal ``n_rows`` share compiled calls.
+        numbers of maps with equal ``n_padded_maps`` share compiled calls.
 
     Returns
     -------

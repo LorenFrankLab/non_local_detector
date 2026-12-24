@@ -2643,7 +2643,7 @@ def _batch_log_rates(cell_rates: jax.Array, columns: jax.Array) -> jax.Array:
 
     Parameters
     ----------
-    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
+    cell_rates : jax.Array, shape (n_cells, n_padded_maps)
         float32 rate of every rate map in each position cell.
     columns : jax.Array, shape (n_electrodes, n_components)
         Rate map of each electrode's components.
@@ -2739,8 +2739,8 @@ def _expected_count(cell_rates: jax.Array, cell_exposure: jax.Array) -> jax.Arra
 
     Parameters
     ----------
-    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
-        Rates in Hz.
+    cell_rates : jax.Array, shape (n_cells, n_padded_maps)
+        Rates in Hz, 0 for the padding maps.
     cell_exposure : jax.Array, shape (n_cells,)
         float64 exposure of each cell, in seconds.
 
@@ -4209,7 +4209,7 @@ def _padded_batch_inputs(
     ----------
     parameters : _BatchParameters
         float64 mixtures of the batch's electrodes.
-    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
+    cell_rates : jax.Array, shape (n_cells, n_padded_maps)
         float32 rate of every rate map in each position cell.
     columns : jax.Array, shape (n_batch_electrodes, n_components)
         Rate map of each electrode's components.
@@ -4255,7 +4255,7 @@ def _electrode_inputs(
     ----------
     parameters : _BatchParameters
         float64 mixtures of the batch's electrodes.
-    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
+    cell_rates : jax.Array, shape (n_cells, n_padded_maps)
         float32 rate of every rate map in each position cell.
     columns : jax.Array, shape (n_electrodes, n_components)
         Rate map of each electrode's components.
@@ -4361,13 +4361,13 @@ def _device_count_matrix(
     ----------
     cell_counts : tuple of jax.Array, shape (n_cells, n_padded_components)
         Each electrode's float64 counts (``_batch_e_step_statistics``).
-    columns : jax.Array or np.ndarray of int, shape (n_rate_maps,)
+    columns : jax.Array or np.ndarray of int, shape (n_padded_maps,)
         Each rate map's column among the electrodes' columns, one electrode's
         after another; for a padding map, any column past the last.
 
     Returns
     -------
-    counts : jax.Array, shape (n_rate_maps, n_cells)
+    counts : jax.Array, shape (n_padded_maps, n_cells)
         float64 counts of every rate map; 0 for the padding maps.
     """
     joined = jnp.concatenate(cell_counts, axis=1)
@@ -4669,8 +4669,8 @@ class _EMRun:
         )
 
         self._n_electrodes = len(spike_times)
-        # Rates of the rate maps at the position cells, on the device once
-        # fitted.
+        # Rates of the rate maps at the position cells, (n_cells,
+        # n_padded_maps), 0 for the padding maps; on the device once fitted.
         self.cell_rates: np.ndarray | jax.Array
         self.mean_rates: list[float] = []
         self.fitted_indices: list[int] = []
@@ -4738,9 +4738,9 @@ class _EMRun:
         # position-free statistics, the stationarity check) pad its mixture
         # to, one count for every electrode and run (``_fit_initial_mixtures``)
         self.n_padded_components: int
-        # Rate maps the device arrays are padded to, the runs' most on an
-        # accelerator, so the runs share the compiled calls that take them;
-        # this run's own count on the CPU (``_fit_initial_mixtures``). The
+        # Rate maps the device arrays are padded to: on an accelerator the
+        # runs' most, rounded up, so the runs share the compiled calls that
+        # take them; on the CPU this run's own (``_fit_initial_mixtures``). The
         # padding comes after the maps, so indexing by map never reaches it.
         self.n_padded_maps: int
         # E-step blocks of each electrode whose spikes fill more than one,
@@ -5234,7 +5234,10 @@ class _EMRun:
         self._update_cell_rates()
 
     def _padded_rates(self, design: jax.Array) -> jax.Array:
-        """float32 rates at ``design``'s rows, (n_rows, n_padded_maps), on the device."""
+        """float32 rates at ``design``'s rows, (n_rows, n_padded_maps), on the device.
+
+        The padding maps' zero coefficients give 1 Hz, not 0.
+        """
         coefficients = pad_rows(self.coefficients, self.n_padded_maps)
         return cast(jax.Array, glm_rates(design, jnp.asarray(coefficients)))
 
@@ -5251,7 +5254,10 @@ class _EMRun:
         self.cell_rates = rates
 
     def interior_rates(self) -> np.ndarray:
-        """float32 rates of the rate maps at the interior bins, (n_interior_bins, n_padded_maps)."""
+        """float32 rates of the rate maps at the interior bins, (n_interior_bins, n_padded_maps).
+
+        Read them by map: the padding maps' are 1 Hz (``_padded_rates``).
+        """
         if not self.fitted_indices:
             n_bins = int(self.prepared.emission_predict_matrix.shape[0])
             return np.zeros((n_bins, 0), dtype=np.float32)
@@ -5791,15 +5797,18 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     fits whose widths round up to the same power of two (``shared_widths``),
     so they compile once per power of two, and fits of one width are not
     padded; the statistics take the most components any electrode's mixture
-    can have (``n_padded_components``), which does not depend on the spikes,
-    so the electrodes, the runs and refits share their compiled kernel.
+    can have, rounded up to one of four sizes per octave
+    (``n_padded_components``), which does not depend on the spikes, so the
+    electrodes with channel counts in one power of two
+    (``_shared_channel_count``), the runs and refits share their compiled
+    kernel.
 
     Each run then holds its electrodes' fits (``initial``) in place of the
     spikes it collected, the runs' shared ``training_blocks``: the E-step
     blocks of the runs' largest electrode, rounded up to a power of two,
     their shared ``batch_shapes`` (``_shared_batch_shapes``), and
     ``n_padded_maps``: on an accelerator the rate maps of the run that has
-    the most, rounded up to a tile count (``padded_tile_count``) so that
+    the most, rounded up the same way (``padded_tile_count``) so that
     refits on other folds share it too.
     """
     on_accelerator = _default_device_is_accelerator()
@@ -5812,7 +5821,8 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     padded_widths = shared_widths(
         width for marks in tiled for width in marks.fit_widths()
     )
-    # Every tile keeps a component of its own.
+    # Each tile with spikes starts a component of its own, so a shank can have
+    # more than requested, up to its tiles.
     most_tiles = max((len(marks.tile_supports) for marks in tiled), default=0)
     for run in runs:
         run.n_padded_components = padded_tile_count(
@@ -6340,9 +6350,9 @@ def _padded_device_marks(
     """Pad an electrode's whitened marks for a one-electrode device kernel.
 
     The spikes go through in blocks of ``block`` rows, however few there
-    are, and the channels are padded to ``_shared_channel_count``, so
-    electrodes with different spike counts and similar channel counts share
-    compiled kernels.
+    are (a compile costs more than the padding rows), and the channels are
+    padded to ``_shared_channel_count``, so electrodes with different spike
+    counts and similar channel counts share compiled kernels.
 
     Parameters
     ----------
