@@ -14,6 +14,7 @@ Submodules by responsibility, each depending only on those listed before it:
 - ``marks``: mark kernels and masked log-space sums.
 - ``poisson``: Poisson emission terms of sorted spike counts.
 - ``kernel_density``: weighted Gaussian kernel density estimation.
+- ``threads``: per-electrode host work on a thread pool.
 
 This package re-exports the submodules' helpers, so imports and pickles that
 name ``non_local_detector.likelihoods.common`` (for example ``KDEModel``) keep
@@ -144,6 +145,11 @@ from non_local_detector.likelihoods.common.spike_rows import (
     spike_row_ids,
     sum_spikes_into_rows,
 )
+from non_local_detector.likelihoods.common.threads import (
+    _map_in_threads,
+    _mapped_in_threads,
+    _threadpool_controller,
+)
 from non_local_detector.likelihoods.common.validation import (
     as_array,
     as_arrays,
@@ -203,6 +209,8 @@ __all__ = [
     "_count_block_rows",
     "_kde_block_rows",
     "_log_kernel_matrix",
+    "_map_in_threads",
+    "_mapped_in_threads",
     "_matrix_emission_is_safe",
     "_normalized_row_ids",
     "_poisson_nonlocal_log_likelihood",
@@ -214,6 +222,7 @@ __all__ = [
     "_segment_totals",
     "_segmented_inclusive_sum",
     "_spikes_are_ascending",
+    "_threadpool_controller",
     "_tiled_kde_rows",
     "_traced_block_log_kde",
     "_traced_blocks",

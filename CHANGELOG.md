@@ -9,12 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Clusterless decoding: the background mark density is computed in blocks
 
-- **Changed:** `MarkReference.log_density`, the background density `q(mark)` of every clusterless likelihood and the No-Spike state, now works through the marks in blocks of 32,768 values (1,024 spikes of 32 channels) instead of in temporary arrays the size of all the marks, whose allocation took longer than the arithmetic. The results are bit-identical, whatever the marks' dtype and memory layout.
-  - One electrode of 572,282 spikes on 32 channels takes 14 MB of working memory instead of 440 MB. On the host, 500,000 spikes take 91 ms instead of 207 ms on 32 channels and 30 ms instead of 42 ms on 4; calls of up to 3,000 spikes on 4 channels, and 300 on 32, take about as long as before.
-- Speed (A100, JAX 0.9.0, one fitted model per case, two rounds alternating with main, host load average 17-39), warm `predict` of the whole recording, and the likelihood's share of it:
-  - `clusterless_probe_mixture`: gio053 (one probe shank in 10 channel groups, 4.0 million spikes) 10.1-10.2 → 9.0 s (4.2 → 3.0 s); RS58 16.3-16.5 → 15.1-15.7 s (5.8-5.9 → 4.9-5.1 s); hc3_468 (8 channels) unchanged within its spread.
-  - gio053 with `clusterless_gmm` 11.8-11.9 → 11.3 s (6.1-6.2 → 5.3 s) and with `clusterless_mark_glm` 11.8-12.0 → 11.0 s (6.1-6.2 → 5.1-5.2 s).
-  - Peak host and device memory of a decode or a fit are unchanged: other steps set them. Decoding on 16 CPU cores is unchanged within its spread, as are fits.
+- **Changed:** `MarkReference.log_density`, the background density `q(mark)` of every clusterless likelihood and the No-Spike state, works through the marks in blocks of 32,768 values instead of in temporary arrays the size of all the marks. Results are bit-identical. On the host, 500,000 spikes take 91 ms instead of 207 ms on 32 channels and 30 ms instead of 42 ms on 4, and one electrode of 572,282 spikes on 32 channels takes 14 MB of working memory instead of 440 MB.
+- Speed (A100, JAX 0.9.0, two rounds alternating with main), warm `predict` of a whole recording: `clusterless_probe_mixture` 10.1-10.2 → 9.0 s on gio053 (4.0 million spikes) and 16.3-16.5 → 15.1-15.7 s on RS58, unchanged on hc3_468; on gio053, `clusterless_gmm` 11.8-11.9 → 11.3 s and `clusterless_mark_glm` 11.8-13.7 → 11.0-12.0 s (five rounds). Fits, CPU decoding and the peak memory of a whole decode are unchanged.
+
+### Clusterless GMM: the electrodes' k-means run on threads
+
+- **Changed:** fitting a `clusterless_gmm` encoding model started each electrode's EM from a scikit-learn k-means that ran on one core while the device waited: 26-30 s of a 39-45 s refit of a Neuropixels probe split into 10 groups of 31-32 channels, or of 12 shanks of 8 channels. Up to four electrodes' k-means now run at once (BLAS single-threaded meanwhile), and EM fits the electrodes in order as their labels arrive.
+  - More threads were not faster: scikit-learn's k-means++ seeding, about a fifth of the k-means time, hardly overlaps on threads.
+  - With `gmm_random_state=None` k-means draws from NumPy's global generator, so those fits still run one electrode at a time and `np.random.seed` still reproduces them. The occupancy fit and direct use of `GaussianMixtureModel` are unchanged.
+  - scikit-learn's warnings about an electrode's k-means can now come before the warnings of an earlier electrode's EM.
+  - A running k-means cannot be stopped, so an interrupted fit (Ctrl-C) now returns when the running ones end, or at a second interrupt.
+- **Fixed:** interrupting a `clusterless_mark_glm` or `clusterless_probe_mixture` fit twice while its electrodes' k-means ran on threads could leave the process's BLAS limited to one thread. It is now restored when they end.
+- **Changed:** the minimum threadpoolctl is 3.5 (was 3.0). Older versions do not recognize the OpenBLAS in NumPy's wheels, so limiting BLAS to one thread, which keeps threaded fits reproducible, silently did nothing.
+- Numerics: unchanged for a set `gmm_random_state` (the default). The k-means labels are identical on five recordings of 3 to 32 channels, CPU fits of three of them are bit-identical, and so are GPU fits of all five with XLA's autotuning off. With autotuning, GPU fits vary between processes as before.
+- Speed (one A100, JAX 0.9.0; first fit / refit on another fold in the same process, median of three alternating rounds):
+  - gio053 (10 groups of 31-32 channels, 4.0 million spikes): 60.6 / 39.7 → 35.0 / 19.4 s.
+  - hc3_468 (12 shanks of 8 channels, 3.5 million): 54.2 / 44.7 → 32.8 / 21.2 s.
+  - RS58 (11 shanks of 26-32 channels, 1.0 million): 36.2 / 26.1 → 24.8 / 14.4 s.
+  - hc3_269 (12 shanks of 4-8 channels, 1.1 million): 20.9 / 10.3 → 15.8 / 6.5 s.
+  - wilbur (12 tetrodes, 0.24 million): 14.2 / 8.3 → 13.7 / 8.0 s, within the spread between rounds.
+- Memory: device peaks are unchanged. On these recordings the host's peak is up to 0.25 GB higher in a refit and up to 0.2 GB higher in a predict in the same process: each running k-means holds a copy of its electrode's spikes, and a second one if zero weights drop some of them, and the allocator keeps some of the memory the threads freed (it does not grow with further fits).
+- CPU: fits are no slower, with 96 or 8 cores, for 64 simulated tetrodes, one electrode, or hc3_269.
 
 ### Track graphs: arms that touch in the 1-D layout need a gap
 
