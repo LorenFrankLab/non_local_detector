@@ -588,8 +588,9 @@ plt.show()
 # linear position, and nothing could tell samples at the two apart. Fitting an
 # `Environment` with that layout raises a `ConfigurationError`. The rule is that
 # a gap is needed between consecutive edges `(a, b)` and `(c, d)` wherever `b`
-# and `c` are different nodes, also if the edges share another node, as
-# `(1, 2)` and `(1, 4)` do here.
+# and `c` are different nodes: here between `(2, 3)` and `(1, 4)`, which puts
+# node 3 next to node 1. Edges that share a node can need one too. If `(1, 4)`
+# came directly after `(1, 2)`, node 2 would be next to node 1.
 #
 # A gap narrower than a bin gives a warning, because samples at the end of one
 # edge can then be binned on the other if its bins are narrower. And anything

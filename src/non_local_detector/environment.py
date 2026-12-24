@@ -336,10 +336,10 @@ def _graph_distances(
     )
 
 
-# Narrowest space between two edges in the 1-D layout that keeps them apart.
-# ``get_track_grid`` merges bin edges within 1e-8, and float32 positions 100
-# along the track are 7.6e-6 apart, so a narrower one is 0 there.
-_NEGLIGIBLE_GAP = 1e-6
+# Narrowest space between two edges in the 1-D layout that keeps them apart, in
+# bins. Rounding moves bin edges and samples, by up to 6e-5 on float32 tracks
+# 1000 long, so a narrower gap can be lost.
+_MIN_GAP_BINS = 0.01
 
 
 class _DisconnectedNeighbors(NamedTuple):
@@ -374,24 +374,81 @@ def _disconnected_neighbors(
     if track_graph is None:
         return []
     edge_order = _edge_order_tuples(configuration["edge_order"])
-    spacings = _spacing_per_gap(
-        _edge_spacing_values(configuration["edge_spacing"]), len(edge_order) - 1
+    edge_spacing = _edge_spacing_values(configuration["edge_spacing"])
+    disconnected = [
+        (index, edge, following)
+        for index, (edge, following) in enumerate(pairwise(edge_order))
+        if edge[1] != following[0]
+    ]
+    if not disconnected:
+        return []
+    ends = _projected_ends(
+        track_graph, edge_order, edge_spacing, [edge for _, edge, _ in disconnected]
     )
-    starts = _edge_start_positions(track_graph, edge_order, spacings)
-    neighbors = []
-    for index, (edge, following) in enumerate(pairwise(edge_order)):
-        if edge[1] != following[0]:
-            end = starts[index] + track_graph.edges[edge]["distance"]
-            neighbors.append(
-                _DisconnectedNeighbors(
-                    gap_index=index,
-                    edge=edge,
-                    following=following,
-                    spacing=spacings[index],
-                    touch=bool(starts[index + 1] - end < _NEGLIGIBLE_GAP),
-                )
-            )
-    return neighbors
+    starts = _projected_ends(
+        track_graph,
+        edge_order,
+        edge_spacing,
+        [following for *_, following in disconnected],
+        first=True,
+    )
+    spacings = _spacing_per_gap(edge_spacing, len(edge_order) - 1)
+    min_gap = _MIN_GAP_BINS * np.min(configuration["place_bin_size"])
+    return [
+        _DisconnectedNeighbors(
+            gap_index=index,
+            edge=edge,
+            following=following,
+            spacing=spacings[index],
+            touch=bool(start - end < min_gap),
+        )
+        for (index, edge, following), end, start in zip(
+            disconnected, ends, starts, strict=True
+        )
+    ]
+
+
+def _projected_ends(
+    track_graph: nx.Graph,
+    edge_order: list[tuple[Any, ...]],
+    edge_spacing: float | list[float],
+    edges: list[tuple[Any, ...]],
+    *,
+    first: bool = False,
+) -> np.ndarray:
+    """Linear position of samples past one end of each edge, as they are decoded.
+
+    The layout adds up the stored ``distance`` of the edges, but a sample is
+    placed at the distance from its edge's first node to its projection, in
+    float64. A rounded or short stored ``distance`` therefore leaves less of a
+    gap than ``edge_spacing``.
+
+    Parameters
+    ----------
+    track_graph, edge_order, edge_spacing
+        The layout.
+    edges : list of 2-tuples, length n_edges
+        Edges of ``edge_order``.
+    first : bool, optional
+        At the edge's first node instead of its second, by default False.
+
+    Returns
+    -------
+    linear_position : np.ndarray, shape (n_edges,)
+    """
+    position = np.asarray(
+        [[track_graph.nodes[node]["pos"] for node in edge] for edge in edges], float
+    )
+    if first:
+        position = position[:, ::-1]
+    linear_position, *_ = _calculate_linear_position(
+        track_graph,
+        2.0 * position[:, 1] - position[:, 0],  # projects onto the end
+        np.asarray([track_graph.edges[edge]["edge_id"] for edge in edges]),
+        edge_order,
+        edge_spacing,
+    )
+    return linear_position
 
 
 def touching_edges(configuration: Mapping[str, Any]) -> list[_DisconnectedNeighbors]:
@@ -614,7 +671,8 @@ class Environment:
         tuple or array. NumPy numbers are accepted. Defaults to 0, which is
         only possible where consecutive edges ``(a, b)`` and ``(c, d)`` of
         ``edge_order`` meet: if ``b`` and ``c`` are different nodes,
-        :meth:`fit_place_grid` raises ``ConfigurationError`` without a gap and
+        :meth:`fit_place_grid` raises ``ConfigurationError`` without a gap (or
+        with one under 1% of ``place_bin_size``, which rounding can close) and
         warns if it is narrower than ``place_bin_size``. The KDE likelihoods
         and ``clusterless_gmm`` smooth along the 1-D layout and need a gap
         several times wider than that smoothing (``position_std`` for KDE).
@@ -1076,12 +1134,19 @@ class Environment:
         if not touching:
             return
         edge_order, edge_spacing = self._linearization_arguments()
+        min_gap = _MIN_GAP_BINS * float(np.min(self.place_bin_size))
         suggested = [
-            "0.0" if spacing < _NEGLIGIBLE_GAP else str(spacing)
+            "0.0" if spacing < min_gap else str(spacing)
             for spacing in _spacing_per_gap(edge_spacing, len(edge_order) - 1)
         ]
         for pair in touching:
             suggested[pair.gap_index] = "gap"
+        closed = (
+            " The spacing given is closed by a stored edge 'distance' shorter than the "
+            "distance between the edge's nodes."
+            if any(pair.spacing >= min_gap for pair in touching)
+            else ""
+        )
         msg = (
             f"Environment {self.environment_name!r}: {describe_neighbors(touching)} "
             "have no gap between them in the 1-D layout, but those are different "
@@ -1089,12 +1154,13 @@ class Environment:
         )
         raise ConfigurationError(
             msg,
+            expected=f"a gap of more than {_MIN_GAP_BINS:.0%} of place_bin_size",
             got=f"edge_spacing={self.edge_spacing!r}",
             hint=f"Use edge_spacing=[{', '.join(suggested)}] with a gap of at least "
             f"place_bin_size ({self.place_bin_size}), wider for likelihoods that "
             "smooth along the layout (see Environment's edge_spacing), or change the "
             "order or direction of the edges. Then fit again, with positions you "
-            "linearized yourself linearized again.",
+            f"linearized yourself linearized again.{closed}",
         )
 
     def _warn_of_narrow_gaps(self) -> None:
@@ -2799,31 +2865,6 @@ def _spacing_per_gap(edge_spacing: float | list[float], n_gaps: int) -> list[flo
     return edge_spacing
 
 
-def _edge_start_positions(
-    track_graph: nx.Graph, edge_order: list[tuple[Any, ...]], spacings: list[float]
-) -> list[Any]:
-    """Linear position at which each edge starts in the 1-D layout.
-
-    Parameters
-    ----------
-    track_graph : nx.Graph
-        Track graph whose edges carry a ``distance`` attribute.
-    edge_order : list of 2-tuples, length n_edges
-        Order in which the edges are laid out in 1D.
-    spacings : list of float, length n_edges - 1
-        Spacing after each edge but the last.
-
-    Returns
-    -------
-    starts : list of float or np.floating, length n_edges
-        In the precision of the graph's distances.
-    """
-    starts: list[Any] = [0.0]
-    for edge, spacing in zip(edge_order[:-1], spacings, strict=True):
-        starts.append(starts[-1] + (track_graph.edges[edge]["distance"] + spacing))
-    return starts
-
-
 def _calculate_linear_position(
     track_graph: nx.Graph,
     position: np.ndarray,
@@ -2867,13 +2908,22 @@ def _calculate_linear_position(
         (np.arange(n_time), _segment_index_of_edge_id(track_graph, track_segment_id))
     ]
 
-    start_node_linear_position: Any = np.asarray(
-        _edge_start_positions(
-            track_graph,
-            edge_order,
-            _spacing_per_gap(edge_spacing, len(edge_order) - 1),
-        )
-    )
+    n_edges = len(edge_order)
+    if isinstance(edge_spacing, (int, float)):
+        edge_spacing = [
+            edge_spacing,
+        ] * (n_edges - 1)
+
+    counter = 0.0
+    start_node_linear_position: Any = []
+
+    for ind, edge in enumerate(edge_order):
+        start_node_linear_position.append(counter)
+        # No gap follows the last edge.
+        if ind < n_edges - 1:
+            counter += track_graph.edges[edge]["distance"] + edge_spacing[ind]
+
+    start_node_linear_position = np.asarray(start_node_linear_position)
 
     track_segment_id_to_start_node_linear_position = {
         track_graph.edges[e]["edge_id"]: snlp
