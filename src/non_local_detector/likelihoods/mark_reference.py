@@ -50,9 +50,8 @@ from non_local_detector.likelihoods.common import (
 REFERENCE_DEGREES_OF_FREEDOM = 3.0
 
 # Mark values that ``MarkReference.log_density`` evaluates at a time: 8 MiB in
-# float64. Blocks of 2**15 to 2**21 values are about as fast, but each NumPy
-# call of a block can wait 5 ms for the interpreter lock while another thread
-# runs Python code, so small blocks are then many times slower.
+# float64. Smaller blocks are hardly faster, and much slower while another thread
+# runs Python code: each NumPy call can then wait 5 ms for the interpreter lock.
 _BLOCK_VALUES = 1 << 20
 
 
@@ -139,9 +138,8 @@ class MarkReference:
         n_rows = max(1, _BLOCK_VALUES // max(n_features, 1))
         log1p_sum = np.empty(n_spikes)
         for start in range(0, max(n_spikes - 1, 1), n_rows):
-            # Each block also takes the next one's first spike, so that none is a
-            # lone spike: NumPy adds the features of a single row of a
-            # Fortran-ordered array in another order, which rounds differently.
+            # Blocks overlap by a spike so that none is a lone spike, whose
+            # features NumPy adds in another order than a Fortran-ordered block's.
             rows = slice(start, start + n_rows + 1)
             # Standardize on the host in float64 so large waveform offsets do
             # not lose digits to float32 subtraction. The copy is overwritten.

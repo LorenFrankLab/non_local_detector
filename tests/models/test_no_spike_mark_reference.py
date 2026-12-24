@@ -10,7 +10,6 @@ import tracemalloc
 
 import numpy as np
 import pytest
-from scipy.special import gammaln
 from scipy.stats import t as student_t
 
 from non_local_detector import (
@@ -547,25 +546,9 @@ def test_mark_reference_parameters_are_read_only():
         reference.scale[0] = 2.0
 
 
-def whole_array_log_density(reference, marks):
-    """``MarkReference.log_density`` with every mark in one float64 expression."""
-    nu = reference.degrees_of_freedom
-    z = (np.asarray(marks, dtype=np.float64) - reference.location) / reference.scale
-    log_normalizer = (
-        gammaln(0.5 * (nu + 1.0)) - gammaln(0.5 * nu) - 0.5 * np.log(nu * np.pi)
-    )
-    return (
-        z.shape[1] * log_normalizer
-        - np.sum(np.log(reference.scale))
-        - 0.5 * (nu + 1.0) * np.sum(np.log1p(z * z / nu), axis=1)
-    )
-
-
 @pytest.mark.parametrize("dtype", ["f8", "f4", "i2", ">f8"])
 @pytest.mark.parametrize("layout", ["C", "F", "strided"])
-def test_log_density_in_blocks_equals_the_whole_array_formula(
-    monkeypatch, dtype, layout
-):
+def test_log_density_does_not_depend_on_the_blocks(monkeypatch, dtype, layout):
     """Bit for bit, wherever the blocks end, and without writing to the marks."""
     n_features = 32
     # Not the default degrees of freedom, which the formula must not assume.
@@ -575,21 +558,25 @@ def test_log_density_in_blocks_equals_the_whole_array_formula(
         degrees_of_freedom=5.0,
     )
     rng = np.random.default_rng(3)
-    # Blocks of four spikes, then of fewer values than one spike has.
-    for block_values in (4 * n_features, 1):
-        monkeypatch.setattr(mark_reference, "_BLOCK_VALUES", block_values)
-        for n_spikes in range(11):
-            marks = rng.normal(1000.0, 300.0, (n_spikes, n_features)).astype(dtype)
-            if layout == "strided":
-                marks = marks.repeat(2, axis=0).repeat(2, axis=1)[::2, ::2]
-            else:
-                marks = np.array(marks, order=layout)
-            before = marks.copy()
-            actual = reference.log_density(marks)
-            np.testing.assert_array_equal(
-                actual, whole_array_log_density(reference, marks)
-            )
-            np.testing.assert_array_equal(marks, before)
+    for n_spikes in range(11):
+        marks = rng.normal(1000.0, 300.0, (n_spikes, n_features)).astype(dtype)
+        if layout == "strided":
+            marks = marks.repeat(2, axis=0).repeat(2, axis=1)[::2, ::2]
+        else:
+            marks = np.array(marks, order=layout)
+        before = marks.copy()
+        in_one_block = reference.log_density(marks)
+        expected = student_t.logpdf(
+            marks, df=5.0, loc=reference.location, scale=reference.scale
+        ).sum(axis=1)
+        np.testing.assert_allclose(in_one_block, expected, **FLOAT64_RELATIVE)
+        # Blocks of four spikes, then of fewer values than one spike has.
+        for block_values in (4 * n_features, 1):
+            with monkeypatch.context() as patch:
+                patch.setattr(mark_reference, "_BLOCK_VALUES", block_values)
+                actual = reference.log_density(marks)
+            np.testing.assert_array_equal(actual, in_one_block)
+        np.testing.assert_array_equal(marks, before)
 
 
 @pytest.mark.parametrize("shape", [(4,), (3, 5), (0, 5), (2, 4, 1)])
