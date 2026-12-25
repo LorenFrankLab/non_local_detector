@@ -90,7 +90,7 @@ NEWTON_STOP_OBJECTIVE_ATOL = 1e-8
 # 4e-8 apart on Linux CI).
 LEAST_SQUARES_OBJECTIVE_ATOL = 1e-7
 # Coefficients of a combination whose true ones are at most 1; steps of rounding
-# left them above 1e4.
+# leave them above 1e4.
 COMBINATION_COEFFICIENT_MAX = 10.0
 # Effect sizes: weights and the penalty's scaling change the fit by more than
 # these; a reset cell's intercept moves by more than 1.
@@ -1096,7 +1096,11 @@ class TestBatchedPoissonRegression:
                         sorted_spikes_glm._newton_direction,
                         least_squares=least_squares,
                     )
-                )(jnp.asarray(hessian), jnp.asarray(gradient))
+                )(
+                    jnp.asarray(hessian),
+                    jnp.asarray(np.maximum(size**2, 0.0)),
+                    jnp.asarray(gradient),
+                )
                 return np.asarray(direction), np.asarray(reported)
 
         # The solution itself, but where it is one of many.
@@ -1148,7 +1152,6 @@ class TestBatchedPoissonRegression:
                     weights,
                     0.0,
                     initial_coefficients=start[cells],
-                    warn_on_nonconvergence=False,
                 )
             return np.asarray(coefficients), [str(w.message) for w in record]
 
@@ -1247,25 +1250,31 @@ class TestBatchedPoissonRegression:
         decrease = _newton_decrease(design_matrix, spikes, weights, fitted, l2_penalty)
         assert np.all(decrease < LEAST_SQUARES_OBJECTIVE_ATOL)
 
-    @pytest.mark.parametrize("dependent", ["unexposed", "copy", "combination"])
+    @pytest.mark.parametrize(
+        "dependent", ["unexposed", "copy", "combination", "near copy"]
+    )
     def test_dependent_basis_functions_are_solved_by_least_squares(
         self, problem, dependent
     ):
         """Without a penalty, a basis function without exposure makes every
-        Hessian exactly singular. One given twice, or one that is a
-        combination of two others, does so in rounding only: of the float32
-        sums, whose last eigenvalue is then as often below zero as above, or
-        of the last pivot. The fit still reaches the optimum of the basis
-        without it, leaving an unexposed one at zero and sharing a copy's
-        weight, and warns once, naming the cells.
+        Hessian exactly singular. A copy, or a combination of others, makes it
+        singular but for rounding, which leaves the last pivot or eigenvalue
+        slightly above or below zero. Where one basis function is also nearly a
+        copy of another ("near copy"), elimination amplifies that rounding and no
+        pivot is small. The fit still reaches the optimum of the basis without
+        it, leaving an unexposed one at zero and sharing a copy's weight, and
+        warns once, naming the cells.
         """
         design_matrix, spikes, weights = problem
         column = {
             "unexposed": np.where(weights == 0.0, 1.0, 0.0),
             "copy": design_matrix[:, 4],
             "combination": 0.3 * design_matrix[:, 2] + 0.7 * design_matrix[:, 4],
+            "near copy": design_matrix[:, 2] + design_matrix[:, 4] / 32,
         }[dependent]
         extended = np.column_stack([design_matrix, column])
+        if dependent == "near copy":  # the one it adds last
+            extended = extended[:, [0, 1, 2, 8, 3, 5, 6, 7, 4]]
         reference = np.asarray(
             fit_poisson_regressions(design_matrix, spikes, weights, 0.0)
         )
@@ -1291,19 +1300,15 @@ class TestBatchedPoissonRegression:
             atol=LEAST_SQUARES_OBJECTIVE_ATOL,
         )
 
-    @pytest.mark.parametrize("chunk", [None, 2], ids=["whole", "chunks"])
-    def test_refit_of_a_singular_cell_warns_of_no_converged_cell(
-        self, monkeypatch, chunk
-    ):
+    def test_refit_of_a_singular_cell_warns_of_no_converged_cell(self, monkeypatch):
         """One cell's Newton system is singular and it is fitted again; the others
         converged in the first solve, so no convergence warning names them. The
-        one warning names the singular cell, also with the systems solved 2 at a
+        one warning names the singular cell, with the systems solved 2 at a
         time."""
         n_segments, n_time = 3, 300
-        if chunk is not None:
-            monkeypatch.setattr(
-                sorted_spikes_glm, "_GLM_SOLVE_CHUNK_BYTES", chunk * 8 * n_segments**2
-            )
+        monkeypatch.setattr(
+            sorted_spikes_glm, "_GLM_SOLVE_CHUNK_BYTES", 2 * 8 * n_segments**2
+        )
         segment = np.arange(n_time) * n_segments // n_time
         design_matrix = np.eye(n_segments)[segment]
         design_matrix[:, 0] = 1.0
@@ -1323,19 +1328,18 @@ class TestBatchedPoissonRegression:
         assert len(messages) == 1
         assert "singular Newton system for 1 of 3 cells (indices [1])" in messages[0]
 
-    @pytest.mark.parametrize("first", [False, True], ids=["last pivot", "inner pivot"])
-    def test_newton_direction_tells_rounding_from_little_curvature(self, first):
-        """Two nearly equal columns leave a pivot of ``p`` of the diagonal entry.
-        The Cholesky solve refuses the 7e-7 that the rounding of float32 sums
-        leaves of a singular system, and solves the 2e-3 of real fits, whichever
-        coefficient has it. Least squares, on float64 sums, leaves out a
-        combination at the 4e-15 of their rounding, but not at 1e-11, where a small
-        penalty can determine it."""
-        order = [1, 2, 0] if first else [0, 1, 2]
+    def test_newton_direction_tells_rounding_from_little_curvature(self):
+        """The Cholesky solve refuses a combination of coefficients with the
+        curvature that rounding of float32 sums leaves of a singular system, up
+        to 8e-7 of the data's, and solves the 2e-4 of real fits. It counts
+        curvature against the data's, whose sums round, not the penalty's: a
+        penalty that all but fixes a difference of coefficients leaves their sum
+        well determined by the data. Least squares, on float64 sums, leaves out a
+        combination at 4e-15, twice what their rounding left, but not at 1e-11,
+        where a small penalty can determine it."""
 
-        def system(pivot):
-            hessian = np.array([[1.0, 0, 0], [0, 1.0, 1.0], [0, 1.0, 1.0 + pivot]])
-            return hessian[np.ix_(order, order)]
+        def nearly_equal(curvature):  # smallest eigenvalue of two equal columns
+            return np.array([[1.0, 1.0 - curvature], [1.0 - curvature, 1.0]])
 
         def solve(hessians, *, least_squares):
             with sorted_spikes_glm._float64_context():
@@ -1343,13 +1347,24 @@ class TestBatchedPoissonRegression:
                     partial(
                         sorted_spikes_glm._newton_direction, least_squares=least_squares
                     )
-                )(jnp.asarray(np.stack(hessians)), jnp.ones((len(hessians), 3)))
+                )(
+                    jnp.asarray(np.stack(hessians)),
+                    jnp.ones((len(hessians), 2)),
+                    jnp.ones((len(hessians), 2)),
+                )
                 return np.asarray(direction), np.asarray(singular)
 
-        direction, _ = solve([system(7e-7), system(2e-3)], least_squares=False)
-        assert np.isfinite(direction).all(axis=1).tolist() == [False, True]
-        # The smallest eigenvalue is a quarter of the pivot times the largest.
-        _, singular = solve([system(4 * 4e-15), system(4 * 1e-11)], least_squares=True)
+        penalty = 1e8 * np.array([[1.0, -1.0], [-1.0, 1.0]])
+        direction, singular = solve(
+            [nearly_equal(8e-7), nearly_equal(2e-4), np.eye(2) + penalty],
+            least_squares=False,
+        )
+        assert singular.tolist() == [True, False, False]
+        assert np.isfinite(direction).all(axis=1).tolist() == [False, True, True]
+        # The largest eigenvalue is 2.
+        _, singular = solve(
+            [nearly_equal(2 * 4e-15), nearly_equal(2 * 1e-11)], least_squares=True
+        )
         assert singular.tolist() == [True, False]
 
     def test_step_test_counts_the_penalty_of_the_step_itself(self, steep_problem):
@@ -1544,17 +1559,115 @@ class TestBatchedPoissonRegression:
         """The capped M-steps of the probe mixture's EM take no more steps where a
         system is singular: the second solve has the cap of the first."""
         design_matrix, spikes, weights = problem
-        with pytest.warns(NumericalWarning, match="singular"):
-            fit_poisson_regressions(
-                np.column_stack([design_matrix, design_matrix[:, 4]]),
-                spikes,
-                weights,
-                0.0,
-                max_steps=2,
-                warn_on_nonconvergence=False,
-            )
+        fit_poisson_regressions(
+            np.column_stack([design_matrix, design_matrix[:, 4]]),
+            spikes,
+            weights,
+            0.0,
+            max_steps=2,
+            warn_on_nonconvergence=False,
+        )
         assert [kwargs["least_squares"] for kwargs, _ in newton_solves] == [False, True]
         assert int(newton_solves[1][1].n_steps) == 2
+
+    def test_cells_are_fitted_again_from_counts_on_the_device(self, problem):
+        """The probe mixture's EM gives its soft counts as a device array. The cells
+        with a singular system, here all but the silent cells 0 and 3, are taken
+        from it as from the same counts in a NumPy array."""
+        design_matrix, spikes, weights = problem
+        design_matrix = np.column_stack([design_matrix, design_matrix[:, 4]])
+        spikes[3] = 0.0
+        with sorted_spikes_glm._float64_context():
+            device_spikes = jnp.asarray(spikes, dtype=jnp.float64)
+
+        def fit(counts):
+            with pytest.warns(NumericalWarning, match="singular") as record:
+                fitted = fit_poisson_regressions(design_matrix, counts, weights, 0.0)
+            return np.asarray(fitted), [str(w.message) for w in record]
+
+        host, messages = fit(spikes)
+        device, device_messages = fit(device_spikes)
+        assert isinstance(device_spikes, jax.Array)
+        # The totals of whole counts are exact, whichever way they are summed.
+        np.testing.assert_array_equal(device, host)
+        assert device_messages == messages
+        assert "4 of 6 cells (indices [1, 2, 4, 5])" in messages[0]
+
+    def test_other_numbers_of_singular_cells_share_the_second_solve(
+        self, problem, newton_solves
+    ):
+        """The first solve ends once the only cells left have a singular system. The
+        second takes repeats of the last one, up to a power of two, so fits with 3
+        and with 4 such cells share its compiled call, and its chunks are of its own
+        number of cells."""
+        design_matrix, spikes, weights = problem
+        design_matrix = np.column_stack([design_matrix, design_matrix[:, 4]])
+        for silent in (1, 2):
+            spikes[silent] = 0.0
+            with pytest.warns(NumericalWarning, match=f"singular .* {5 - silent} of 6"):
+                fit_poisson_regressions(design_matrix, spikes, weights, 0.0)
+        assert [len(state.coefficients) for _, state in newton_solves] == [6, 4, 6, 4]
+        for first, second in (newton_solves[:2], newton_solves[2:]):
+            assert int(first[1].n_steps) == 1
+            assert second[0]["cells_per_chunk"] == 4
+
+    def test_start_a_little_worse_than_the_cold_start_is_replaced(self, problem):
+        """A start with e times each cell's mean rate has an objective above the cold
+        start's by 0.7 of that rate, so the cell's step is that from the cold start;
+        from the start itself it would end 0.3 or more away."""
+        design_matrix, spikes, weights = problem
+        design_matrix, spikes = design_matrix[:, :1], spikes[1:]
+        start = np.log(spikes.sum(axis=1) / weights.sum())[:, None] + 1.0
+
+        def step(initial_coefficients):
+            return np.asarray(
+                fit_poisson_regressions(
+                    design_matrix,
+                    spikes,
+                    weights,
+                    initial_coefficients=initial_coefficients,
+                    max_steps=1,
+                    warn_on_nonconvergence=False,
+                )
+            )
+
+        np.testing.assert_allclose(
+            step(start), step(None), rtol=0, atol=NEWTON_STOP_COEFFICIENT_ATOL
+        )
+
+    def test_ill_conditioned_penalty_needs_no_second_solve(
+        self, problem, newton_solves
+    ):
+        """A smoothness prior much longer than the basis functions all but fixes
+        their differences, so the system is ill-conditioned, but the penalty has no
+        rounding and the data determine the rest: one solve will do."""
+        design_matrix, spikes, weights = problem
+        differences = np.diff(np.eye(design_matrix.shape[1])[1:], axis=0)
+        penalty_matrix = 1e9 * differences.T @ differences
+        fit_poisson_regressions(
+            design_matrix,
+            spikes,
+            weights,
+            penalty_matrix=penalty_matrix,
+            max_steps=2,
+            warn_on_nonconvergence=False,
+        )
+        assert len(newton_solves) == 1
+
+    def test_nonconvergence_flag_silences_the_singular_warning_too(self, problem):
+        """A capped EM step warns of nothing: its cells and their numbers change from
+        step to step, and the fit after the last one warns."""
+        design_matrix, spikes, weights = problem
+        design_matrix = np.column_stack([design_matrix, design_matrix[:, 4]])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            fit_poisson_regressions(
+                design_matrix, spikes, weights, 0.0, warn_on_nonconvergence=False
+            )
+
+    def test_max_steps_must_be_an_integer(self, problem):
+        with pytest.raises(TypeError, match="integer"):
+            fit_poisson_regressions(*problem, max_steps=2.5)
 
     @pytest.mark.parametrize("l2_penalty", [1e-3, 0.0], ids=["definite", "singular"])
     def test_newton_systems_solved_in_chunks_give_the_same_fit(
@@ -2695,3 +2808,31 @@ class TestSmoothnessPriorOnPreparedBasis:
             **FLOAT64_RELATIVE,
         )
         assert smooth.coefficient_penalty(smooth_coef) > 0.0
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("n_cells", [1, 7, 40, 1000])
+def test_blocks_of_the_sums_stay_within_the_byte_bound(monkeypatch, n_cells, dtype):
+    """No array of a block or chunk exceeds ``_GLM_BLOCK_BYTES``, in the float64 of
+    the second solve either, and the chunks of cells are as equal as they can be,
+    so that less than one cell per chunk is padding."""
+    n_rows, n_coefficients = 500, 6
+    n_pairs = n_coefficients * (n_coefficients + 1) // 2
+    limit = 16 * 1024
+    monkeypatch.setattr(sorted_spikes_glm, "_GLM_BLOCK_BYTES", limit)
+    design = np.zeros((n_rows, n_coefficients), dtype=dtype)
+    n_bytes = design.itemsize
+    with sorted_spikes_glm._float64_context():
+        *_, block_rows = sorted_spikes_glm._row_blocks(
+            design, np.zeros((n_cells, n_rows), dtype=dtype), np.zeros(n_rows, dtype)
+        )
+    assert block_rows == 1 or n_cells * n_coefficients * block_rows * n_bytes <= limit
+    cells_per_chunk, hessian_rows = sorted_spikes_glm._hessian_layout(n_cells, design)
+    for shape in [
+        (cells_per_chunk, n_pairs),
+        (hessian_rows, n_pairs),
+        (cells_per_chunk, hessian_rows),
+    ]:
+        assert np.prod(shape) * n_bytes <= limit
+    n_chunks = -(-n_cells // cells_per_chunk)
+    assert 0 <= n_chunks * cells_per_chunk - n_cells < n_chunks
