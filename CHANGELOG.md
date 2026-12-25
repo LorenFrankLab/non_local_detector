@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Changed:** the inner-validation E-step scores up to 16 blocks of 4,096 spikes at once on an accelerator, as the training E-step does, instead of one at a time. Like it, it now scores a whole batch of electrodes by one density form, so only that form is compiled. An electrode with a single training spike starts in the same form as the others, which spares its batch a second compile.
 - **Changed:** on an accelerator, components of full covariance that span all of an electrode's channels are scored in the training E-step from the channel-pair products that the covariance update takes anyway, in float64, instead of by a float32 projection on every basis column. In simulated electrodes of 4 to 32 channels the log densities' largest error fell from 3e-5-7e-4 to 4e-6-3e-5.
+- **Changed:** on an accelerator, the EM batches take the requested number of components (`n_mark_components`) and a padded number of electrodes, whatever a fold's fits kept, so a refit on another fold finds more of its programs compiled.
+- Numerics: CPU fits are bit-identical to before (20 simulated cases). On the GPU, with XLA's autotuning off, decoding five whole recordings with the refitted models changed the log likelihood by at most 0.93 nats of 5.5e8 and a posterior probability by at most 5e-4; the most likely position changed in 33 of the 0.97 million bins of gio053 and RS58, and otherwise in stretches without information, whose best positions tie to 1e-9.
+- Speed (one A100 80GB, JAX 0.9.0, main and this change alternating, medians of three rounds; first fit, then a refit on another fold in the same process):
+  - gio053 (one probe shank in 10 groups of 31-32 channels): 74.1 → 66.2 s, refit 52.2 → 43.6 s.
+  - RS58 (11 shanks of 26-32 channels): 47.2 → 44.5 s, refit 25.8 → 22.2 s.
+  - hc3_468 (12 shanks of 8 channels): 66.2 → 59.3 s, refit 42.2 → 38.0 s.
+  - hc3_269 (12 shanks of 4-8 channels): 52.3 → 51.4 s, refit 18.5 → 17.8 s, within the spread between rounds.
+  - wilbur (12 tetrodes): 33.4 → 33.0 s, refit 28.3 → 15.2 s (20 → 9 programs compiled).
+- Memory: device peaks are unchanged, but for wilbur's first fit (0.27 → 0.41 GB, as its refit's).
 
 ### Clusterless decoding: the background mark density is computed in blocks
 

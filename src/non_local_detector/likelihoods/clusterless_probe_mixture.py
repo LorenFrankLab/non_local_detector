@@ -5986,22 +5986,28 @@ class _BatchShape(NamedTuple):
     n_components: int  # padded (``padded_tile_count``)
 
 
-def _batch_shape(run_fits: Sequence[Sequence[_InitialFit]]) -> _BatchShape:
-    """Return the smallest shape that holds each run's batch of its ``run_fits``.
+def _batch_shape(
+    run_fits: Sequence[Sequence[_InitialFit]], least_components: int = 1
+) -> _BatchShape:
+    """Return a shape that holds each run's batch of its ``run_fits``.
 
     Its blocks take the rows of the runs' largest electrode, and its block
-    count is of those rows; its channels and padded component count are the
-    most of any of the fits, each taken on its own.
+    count is of those rows; its channels and component count are the most of
+    any of the fits, each taken on its own. The electrodes and components (at
+    least ``least_components``) are padded, so that a fit with one more or
+    less of them, such as another fold's, finds the calls compiled.
     """
     fits = [fit for run in run_fits for fit in run]
     spikes = [[len(fit.marks_whitened) for fit in run] for run in run_fits]
     block = max(map(_batch_block, spikes))
     return _BatchShape(
-        n_electrodes=max(map(len, run_fits)),
+        n_electrodes=padded_tile_count(max(map(len, run_fits))),
         n_blocks=max(sum(_batch_layout(n, block).n_blocks) for n in spikes),
         block=block,
         n_channels=max(fit.mixture.n_channels for fit in fits),
-        n_components=padded_tile_count(max(fit.mixture.n_components for fit in fits)),
+        n_components=padded_tile_count(
+            max(least_components, *(fit.mixture.n_components for fit in fits))
+        ),
     )
 
 
@@ -6018,8 +6024,13 @@ def _shared_batch_shapes(runs: list[_EMRun]) -> dict[tuple[Any, ...], _BatchShap
     as on the host route. The requested count, the position cells and the
     electrodes do not change between folds, so neither does the choice,
     unless tiles fit more than requested: then the largest fitted count,
-    which can change, decides it.
+    which can change, decides it. On an accelerator such a batch takes the
+    requested count itself, whatever its fits kept; the CPU, whose calls take
+    one electrode, would only do more work.
     """
+    n_cells = max(run.prepared.n_position_cells for run in runs)
+    requested = max(run._init_kwargs["n_mark_components"] for run in runs)
+    least = requested if _default_device_is_accelerator() else 1
 
     def shapes(*, by_components: bool) -> dict[tuple[Any, ...], _BatchShape]:
         fits: dict[tuple[Any, ...], list[list[_InitialFit]]] = {}
@@ -6028,11 +6039,10 @@ def _shared_batch_shapes(runs: list[_EMRun]) -> dict[tuple[Any, ...], _BatchShap
                 signature = _batch_signature(fit.mixture, by_components=by_components)
                 fits.setdefault(signature, [[] for _ in runs])[index].append(fit)
         return {
-            signature: _batch_shape(run_fits) for signature, run_fits in fits.items()
+            signature: _batch_shape(run_fits, 1 if by_components else least)
+            for signature, run_fits in fits.items()
         }
 
-    n_cells = max(run.prepared.n_position_cells for run in runs)
-    requested = max(run._init_kwargs["n_mark_components"] for run in runs)
     joined = {
         signature: shape
         for signature, shape in shapes(by_components=False).items()

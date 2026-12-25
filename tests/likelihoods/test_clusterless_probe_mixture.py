@@ -5610,15 +5610,15 @@ def _fit_tiled_probes(**options):
     )
 
 
-def test_device_statistics_batch_pads_to_the_runs_largest_padded_component_count(
+def test_device_statistics_batch_pads_to_the_requested_component_count(
     monkeypatch, em_runs
 ):
-    """Every run's device-statistics batch takes the runs' largest component
-    count rounded up to a tile count (``padded_tile_count``), not its own
-    largest: here the inner-validation runs fit the first electrode 8 or 9
-    components, which pad to 8 and 10, and every run's batch takes 10, so
-    the runs share one compiled E-step, as do folds whose largest counts
-    round to one tile count."""
+    """Every run's device-statistics batch takes the requested component count,
+    not the largest that its fits kept: here 12, while the inner-validation
+    runs keep 8 or 9 components on the first electrode, which would pad to 8
+    and 10. The runs share one compiled E-step, and so does a refit on another
+    fold, whatever it keeps. Their validation E-steps take up to 16 blocks at
+    once."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
@@ -5629,15 +5629,39 @@ def test_device_statistics_batch_pads_to_the_runs_largest_padded_component_count
         started[id(self)] = max(mixture.n_components for mixture in self.fitted)
         return start_batches(self, *args, **kwargs)
 
+    most_blocks = set()
+    validation_e_step = cpm._e_step_batch
+
+    def recording_validation_e_step(*args, **kwargs):
+        most_blocks.add(kwargs["most_blocks"])
+        return validation_e_step(*args, **kwargs)
+
     monkeypatch.setattr(cpm._EMRun, "_start_batches", recording_start_batches)
+    monkeypatch.setattr(cpm, "_e_step_batch", recording_validation_e_step)
     cpm._batch_e_step_statistics.clear_cache()
     _fit_separated_clusters((9, 3, 2), n_mark_components=12, em_validation_blocks=2)
     runs = list(dict.fromkeys(em_runs))
     assert all(run._device_statistics for run in runs)
     # The case: the runs' own largest counts pad to different tile counts.
     assert sorted(started.values()) == [8, 9, 9]
-    assert {batch.columns.shape for run in runs for batch in run.batches} == {(3, 10)}
+    assert {batch.columns.shape for run in runs for batch in run.batches} == {(3, 12)}
     assert cpm._batch_e_step_statistics._cache_size() == 1
+    assert most_blocks == {16}
+
+
+def test_batch_shape_leaves_room_for_another_electrode():
+    """A batch of 9 electrodes takes 10, so a fold in which another electrode of 9
+    or 10 has spikes finds the calls compiled."""
+    import types
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import _batch_shape
+
+    fit = types.SimpleNamespace(
+        marks_whitened=np.zeros((5, 4)),
+        mixture=types.SimpleNamespace(n_channels=4, n_components=3),
+    )
+    shapes = {_batch_shape([[fit] * n], 8) for n in (9, 10)}
+    assert {(shape.n_electrodes, shape.n_components) for shape in shapes} == {(10, 8)}
 
 
 @pytest.mark.parametrize("over_budget", [False, True], ids=["at", "over"])
@@ -5648,7 +5672,7 @@ def test_device_statistics_batch_pads_to_the_runs_largest_padded_component_count
             "clusters",
             [9, 3, 2],
             12,
-            [((0, 1, 2), (3, 10))],
+            [((0, 1, 2), (3, 12))],
             [((0,), (1, 10)), ((1,), (1, 3)), ((2,), (1, 2))],
             id="11 requested",
         ),
@@ -5671,7 +5695,7 @@ def test_device_statistics_batch_takes_every_component_count_within_the_cell_arr
     every other electrode's counts to them. The components are the
     requested count rounded up to a tile count, or the largest fitted where
     tiles fit more than requested. At exactly the budget the electrodes
-    share one batch, and one byte under it they split into one batch per
+    share one batch of them, and one byte under it they split into one batch per
     padded component count, each of its own padded count: three electrodes
     of 9, 3 and 2 components at 11 requested (counted as 12), and two tiled
     shanks of 6 and 4 components at one requested (counted as 6). The fit
