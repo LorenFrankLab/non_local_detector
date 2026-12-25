@@ -5649,19 +5649,24 @@ def test_device_statistics_batch_pads_to_the_requested_component_count(
     assert most_blocks == {16}
 
 
-def test_batch_shape_leaves_room_for_another_electrode():
-    """A batch of 9 electrodes takes 10, so a fold in which another electrode of 9
-    or 10 has spikes finds the calls compiled."""
-    import types
+def test_fits_of_nine_and_ten_electrodes_share_the_training_e_step(monkeypatch):
+    """A batch of 9 electrodes takes 10, so a refit in which one more or one less
+    electrode has spikes finds the training E-step compiled. (The validation
+    E-step and the device M-step take the batch's own electrodes and compile
+    again.)"""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
-    from non_local_detector.likelihoods.clusterless_probe_mixture import _batch_shape
-
-    fit = types.SimpleNamespace(
-        marks_whitened=np.zeros((5, 4)),
-        mixture=types.SimpleNamespace(n_channels=4, n_components=3),
-    )
-    shapes = {_batch_shape([[fit] * n], 8) for n in (9, 10)}
-    assert {(shape.n_electrodes, shape.n_components) for shape in shapes} == {(10, 8)}
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    cpm._batch_e_step_statistics.clear_cache()
+    for n_electrodes in (9, 10):
+        _fit_full_support_electrodes(
+            (4,) * n_electrodes,
+            measured_noise=True,
+            covariance_rank=None,
+            spike_counts=(200,) * n_electrodes,
+            n_em_iterations=1,
+        )
+        assert cpm._batch_e_step_statistics._cache_size() == 1
 
 
 @pytest.mark.parametrize("over_budget", [False, True], ids=["at", "over"])

@@ -5995,7 +5995,7 @@ def _batch_shape(
     count is of those rows; its channels and component count are the most of
     any of the fits, each taken on its own. The electrodes and components (at
     least ``least_components``) are padded, so that a fit with one more or
-    less of them, such as another fold's, finds the calls compiled.
+    less of them, such as another fold's, finds the training E-step compiled.
     """
     fits = [fit for run in run_fits for fit in run]
     spikes = [[len(fit.marks_whitened) for fit in run] for run in run_fits]
