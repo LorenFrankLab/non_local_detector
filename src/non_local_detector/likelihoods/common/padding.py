@@ -7,6 +7,20 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 
+def _default_device_is_accelerator() -> bool:
+    """Whether ``jnp.asarray`` places new arrays on an accelerator.
+
+    It follows ``jax.default_device``, so on a GPU host a fit inside
+    ``jax.default_device(cpu)`` takes the CPU paths and pads nothing. It reads
+    the configuration rather than placing an array: the mark mixtures' initial
+    fits ask from worker threads before they take their turn on the accelerator.
+    """
+    device = jax.config.jax_default_device  # type: ignore[attr-defined]  # config option registered dynamically by JAX
+    if device is None:
+        return jax.default_backend() != "cpu"
+    return (device if isinstance(device, str) else device.platform) != "cpu"
+
+
 def _quarter_octave(n: int) -> int:
     """Smallest of four sizes per octave that is at least ``n`` (``n >= 1``)."""
     step = 1 << max((n - 1).bit_length() - 3, 0)

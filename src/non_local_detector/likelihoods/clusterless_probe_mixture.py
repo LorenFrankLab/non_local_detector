@@ -91,7 +91,6 @@ from non_local_detector.likelihoods.clusterless_mark_glm import (
     ScaledRates,
     SpikeRateTerms,
     _accelerator_turn,
-    _default_device_is_accelerator,
     block_log_rates,
     fit_mark_mixture,
     mixed_log_intensity,
@@ -134,6 +133,9 @@ from non_local_detector.likelihoods.common import (
     validate_positive_int,
     validate_spike_feature_pair,
     weighted_mean_rate,
+)
+from non_local_detector.likelihoods.common.padding import (
+    _default_device_is_accelerator,
 )
 from non_local_detector.likelihoods.encoding_model import ClusterlessEncodingModel
 from non_local_detector.likelihoods.mark_reference import (

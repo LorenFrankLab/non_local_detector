@@ -5132,7 +5132,6 @@ def test_runs_of_different_component_totals_share_the_compiled_fit(
     from non_local_detector.likelihoods import sorted_spikes_glm
 
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
-    monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda array: True)
     if not device_statistics:
         monkeypatch.setattr(
             cpm._EMRun, "_device_sums_apply", lambda self, mixture: False
@@ -5141,10 +5140,7 @@ def test_runs_of_different_component_totals_share_the_compiled_fit(
         # One byte under the counts of 3 electrodes, 204 cells and 12 components.
         monkeypatch.setattr(cpm, "_CELL_ARRAY_BYTES", 3 * 204 * 12 * 8 - 1)
     kernels = [
-        sorted_spikes_glm._poisson_regression_sums,
-        sorted_spikes_glm._poisson_hessian_sums,
-        sorted_spikes_glm._poisson_data_change_sums,
-        sorted_spikes_glm._newton_directions_float64,
+        sorted_spikes_glm._newton_solve,
         cpm._expected_count,
         cpm._position_free_statistics_block,
         cpm._best_component_distance_block,
@@ -5184,10 +5180,8 @@ def test_refit_with_fewer_rate_maps_compiles_nothing(
     at SQUAREM's extrapolated parameters included. Without validation runs,
     the first fit's one run has 14 maps, so no padding, and the refit's 13."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
-    from non_local_detector.likelihoods import sorted_spikes_glm
 
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
-    monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda array: True)
     # A program that an earlier test compiled would otherwise not be counted.
     jax.clear_caches()
 
@@ -8793,3 +8787,32 @@ class TestCopiedContactWarning:
         ]
         assert np.all(np.isfinite(log_likelihoods[0]))
         np.testing.assert_array_equal(log_likelihoods[0], log_likelihoods[1])
+
+
+def test_em_log_likelihood_is_finite_where_a_rate_overflows_without_exposure():
+    """Two exposed positions with very different rates, under a prior too weak to
+    limit the slope between them, make the rate at a third, of zero weight,
+    overflow. It adds nothing to the expected count, so every iteration's log
+    likelihood is finite, and EM stops once it no longer rises."""
+    env = Environment(environment_name="", place_bin_size=2.0)
+    env.fit_place_grid(np.linspace(0, 60, 61)[:, None], infer_track_interior=False)
+    position = np.repeat([20.0, 21.0, 45.0], 200)[:, None]
+    spike_times = np.concatenate(
+        [np.linspace(0.05, 1.9, 2), np.linspace(2.05, 3.9, 200)]
+    )
+    model = fit_clusterless_probe_mixture_encoding_model(
+        np.arange(len(position)) * 0.01,
+        position,
+        [spike_times],
+        [np.random.default_rng(0).normal(size=(len(spike_times), 4))],
+        env,
+        weights=np.repeat([1.0, 1.0, 0.0], 200),
+        n_mark_components=1,
+        log_rate_prior_std=1000.0,
+        em_validation_blocks=0,
+        emission_knot_spacing=15.0,
+        disable_progress_bar=True,
+    )
+    trace = model["em_diagnostics"]["train_log_likelihood"]
+    assert np.all(np.isfinite(trace))
+    assert len(trace) < 10  # of 100 iterations

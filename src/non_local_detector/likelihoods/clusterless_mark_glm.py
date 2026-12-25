@@ -108,6 +108,9 @@ from non_local_detector.likelihoods.common import (
     validate_spike_feature_pair,
     weighted_mean_rate,
 )
+from non_local_detector.likelihoods.common.padding import (
+    _default_device_is_accelerator,
+)
 from non_local_detector.likelihoods.encoding_model import ClusterlessEncodingModel
 from non_local_detector.likelihoods.gmm import estimate_log_gaussian_prob
 from non_local_detector.likelihoods.mark_reference import (
@@ -665,22 +668,6 @@ def _fit_variational_mixture(
         n_iter=n_iter,
         converged=converged,
     )
-
-
-def _default_device_is_accelerator() -> bool:
-    """Whether ``jnp.asarray`` places new arrays on an accelerator.
-
-    It follows ``jax.default_device``, so on a GPU host a fit inside
-    ``jax.default_device(cpu)`` takes the CPU paths: the probe mixture's
-    routes, and the mark fits' turns on the accelerator
-    (``_accelerator_turn``) and padding. It reads the configuration rather
-    than placing an array: the initial fits ask from worker threads before
-    they take their turn on the accelerator.
-    """
-    device = jax.config.jax_default_device  # type: ignore[attr-defined]  # config option registered dynamically by JAX
-    if device is None:
-        return jax.default_backend() != "cpu"
-    return (device if isinstance(device, str) else device.platform) != "cpu"
 
 
 _ACCELERATOR_LOCK = threading.Lock()
