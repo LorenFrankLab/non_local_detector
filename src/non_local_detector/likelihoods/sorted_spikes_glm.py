@@ -2370,6 +2370,13 @@ def _fit_poisson_regressions(
     rounded to float32 and each cell's float64 total is summed there. See
     ``fit_poisson_regressions`` for the arguments and result.
     """
+    if (
+        isinstance(design_matrix, jax.Array)
+        and isinstance(spikes, jax.Array)
+        and design_matrix.devices() != spikes.devices()
+    ):
+        # One compiled call takes both: the design follows the counts' device.
+        design_matrix = np.asarray(design_matrix)
     with _float64_context():
         # A prepared basis' float32 design is on the device, and stays there.
         design_matrix = (

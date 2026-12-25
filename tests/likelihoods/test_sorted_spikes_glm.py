@@ -4,6 +4,9 @@ Tests the Poisson GLM implementation for sorted spike data, including spline
 basis generation, model fitting, and likelihood prediction.
 """
 
+import os
+import subprocess
+import sys
 import warnings
 from functools import partial
 from typing import NamedTuple
@@ -1819,6 +1822,42 @@ def test_position_without_exposure_does_not_change_the_fitted_rates():
         np.log([1.0, 4.0]),
         rtol=0,
         atol=FLOAT64_OPTIMUM_LOG_RATE_ATOL,
+    )
+
+
+_TWO_DEVICES_CHECK = """
+import jax
+import numpy as np
+
+from non_local_detector.likelihoods.sorted_spikes_glm import fit_poisson_regressions
+
+first, second = jax.devices()
+rng = np.random.default_rng(0)
+design = np.column_stack([np.ones(50), rng.normal(size=50)]).astype(np.float32)
+spikes = rng.poisson(1.0, (2, 50)).astype(np.float32)
+expected = np.asarray(fit_poisson_regressions(design, spikes, np.ones(50), 1.0))
+for one, other in [(first, second), (second, first)]:
+    fitted = fit_poisson_regressions(
+        jax.device_put(design, one), jax.device_put(spikes, other), np.ones(50), 1.0
+    )
+    assert fitted.devices() == {other}, fitted.devices()
+    np.testing.assert_array_equal(np.asarray(fitted), expected)
+"""
+
+
+def test_design_and_counts_may_be_on_different_devices():
+    """The fit runs on the counts' device.
+
+    Runs in a subprocess with two host devices, which must be set before JAX
+    starts.
+    """
+    env = {
+        **os.environ,
+        "XLA_FLAGS": "--xla_force_host_platform_device_count=2",
+        "JAX_PLATFORMS": "cpu",
+    }
+    subprocess.run(
+        [sys.executable, "-c", _TWO_DEVICES_CHECK], env=env, check=True, timeout=120
     )
 
 
