@@ -6,7 +6,6 @@ against those states change with the waveform units.
 """
 
 import pickle
-import tracemalloc
 
 import numpy as np
 import pytest
@@ -38,6 +37,7 @@ from tests.conftest import (
     FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     em_stops_at_max_iter,
+    traced_peak,
 )
 from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
@@ -593,12 +593,7 @@ def test_log_density_holds_a_block_of_marks_not_a_copy_of_them():
     """
     marks = np.zeros((1 << 19, 32), dtype=np.int16)
     reference = MarkReference(np.zeros(32), np.ones(32))
-    tracemalloc.start()
-    try:
-        reference.log_density(marks)
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+    _, peak = traced_peak(lambda: reference.log_density(marks))
     assert peak < marks.nbytes
 
 
