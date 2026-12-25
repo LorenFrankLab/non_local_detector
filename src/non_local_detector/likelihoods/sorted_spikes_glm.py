@@ -1568,12 +1568,14 @@ def _cholesky_direction(
     # Inverse iteration from an arbitrary vector: the second step lengthens it
     # by about one over the smallest curvature, relative to the data's.
     scale = jnp.sqrt(data_diagonal)
-    start = jnp.asarray(np.random.default_rng(0).normal(size=gradient.shape))
-    once = scale * solve(scale * start)
+    start = np.random.default_rng(0).normal(size=gradient.shape)
+    # The first step in one call with the direction.
+    both = solve(jnp.stack([gradient, scale * start], axis=1))
+    once = scale * both[:, 1]
     twice = scale * solve(scale * once)
     # False also where the factorization failed: its factor is NaN.
     resolved = jnp.linalg.norm(_GLM_MIN_CURVATURE * twice) <= jnp.linalg.norm(once)
-    return jnp.where(resolved, -solve(gradient), jnp.nan), ~resolved
+    return jnp.where(resolved, -both[:, 0], jnp.nan), ~resolved
 
 
 def _least_squares_direction(
@@ -2099,13 +2101,15 @@ def _newton_solve(
 
 
 def _row_blocks(
-    design_matrix: np.ndarray, spikes: np.ndarray | jax.Array, weights: np.ndarray
+    design_matrix: np.ndarray | jax.Array,
+    spikes: np.ndarray | jax.Array,
+    weights: np.ndarray,
 ) -> tuple[jax.Array, jax.Array, jax.Array, int]:
     """Pad the rows to whole blocks for ``_poisson_regression_sums``.
 
     Parameters
     ----------
-    design_matrix : np.ndarray, shape (n_time, n_coefficients)
+    design_matrix : np.ndarray or jax.Array, shape (n_time, n_coefficients)
         Design, in the precision of the sums, as are the others.
     spikes : np.ndarray or jax.Array, shape (n_cells, n_time)
         Event mass per row and cell. A device array is padded on its device,
@@ -2134,6 +2138,9 @@ def _row_blocks(
     )
     n_padded = -(-n_time // block_rows) * block_rows
     padding = n_padded - n_time
+    if not padding:
+        design, counts, exposure = map(jnp.asarray, (design_matrix, spikes, weights))
+        return design, counts, exposure, block_rows
     design = jnp.asarray(np.pad(design_matrix, ((0, padding), (0, 0))))
     counts = (
         jnp.pad(spikes, ((0, 0), (0, padding)))
@@ -2344,8 +2351,13 @@ def _fit_poisson_regressions(
     rounded to float32 and each cell's float64 total is summed there. See
     ``fit_poisson_regressions`` for the arguments and result.
     """
-    design_matrix = np.asarray(design_matrix, dtype=np.float32)
     with _float64_context():
+        # A prepared basis' float32 design is on the device, and stays there.
+        design_matrix = (
+            design_matrix.astype(jnp.float32)
+            if isinstance(design_matrix, jax.Array)
+            else np.asarray(design_matrix, dtype=np.float32)
+        )
         if isinstance(spikes, jax.Array):
             spikes = spikes.astype(jnp.float32)
             # A call of its own on the float32 array: in one program with
@@ -2424,7 +2436,7 @@ def _fit_poisson_regressions(
                 _GLM_SOLVE_CHUNK_BYTES // (8 * n_coefficients**2)
             ),
         )
-        return cast(_NewtonState, jax.device_get(state))
+        return cast(_NewtonState, state)
 
     with _float64_context():
         if _default_device_is_accelerator():
@@ -2436,8 +2448,12 @@ def _fit_poisson_regressions(
                 spikes, spike_sum = spikes[chosen], spike_sum[chosen]
                 init = init[chosen]
         fit = solve(spikes, spike_sum, init, np.float32)
-        fit = jax.tree.map(lambda x: x[:n_cells] if x.ndim else x, fit)
-        suspect = np.flatnonzero(fit.singular)
+        if len(fit.singular) > n_cells:
+            # On the host: on the device, a slice compiles for each number of cells.
+            fit = jax.tree.map(
+                lambda x: x[:n_cells] if x.ndim else x, jax.device_get(fit)
+            )
+        suspect = np.flatnonzero(np.asarray(fit.singular))
         if suspect.size:
             # The cells that stopped at a system that may be singular, again from
             # the start; few fits have one. Repeats of the last cell bring their
@@ -2446,10 +2462,15 @@ def _fit_poisson_regressions(
             chosen = np.pad(suspect, (0, n_solved - suspect.size), mode="edge")
             refit = solve(spikes[chosen], spike_sum[chosen], init[chosen], np.float64)
             fit = jax.tree.map(np.array, fit)  # writable copies
-            for whole, part in zip(fit, refit, strict=True):
+            for whole, part in zip(fit, jax.device_get(refit), strict=True):
                 if whole.ndim:  # not the number of steps
                     whole[suspect] = part[: suspect.size]
-    if warn_on_nonconvergence and np.any(fit.singular):
+    # On the device: the M-steps of an EM read nothing else of the fit back.
+    fitted = jnp.asarray(fit.coefficients, dtype=jnp.result_type(float))
+    if not warn_on_nonconvergence:
+        return fitted
+    fit = jax.device_get(fit)
+    if np.any(fit.singular):
         cells = np.flatnonzero(fit.singular).tolist()
         warnings.warn(
             f"GLM Poisson regression had a singular Newton system for "
@@ -2468,7 +2489,7 @@ def _fit_poisson_regressions(
     # diverged to a non-finite loss or gradient (``NaN <= tol`` is ``False``).
     gradient_norm = np.max(np.abs(fit.gradient), axis=1)
     unconverged = ~(np.isfinite(fit.loss) & (gradient_norm <= GLM_CONVERGENCE_GRAD_TOL))
-    if warn_on_nonconvergence and unconverged.any():
+    if unconverged.any():
         worst = float(
             np.max(
                 np.where(np.isfinite(gradient_norm), gradient_norm, np.inf)[unconverged]
@@ -2485,7 +2506,7 @@ def _fit_poisson_regressions(
             stacklevel=user_stacklevel(),
         )
 
-    return jnp.asarray(fit.coefficients)
+    return fitted
 
 
 def fit_poisson_regression(
