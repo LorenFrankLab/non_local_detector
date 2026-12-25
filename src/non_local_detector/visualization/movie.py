@@ -9,7 +9,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import xarray as xr
-from mpl_toolkits.axes_grid1.anchored_artists import AnchoredSizeBar  # type: ignore[import-untyped]  # mpl_toolkits ships no stubs
+from mpl_toolkits.axes_grid1.anchored_artists import (
+    AnchoredSizeBar,  # type: ignore[import-untyped]  # mpl_toolkits ships no stubs
+)
 
 from non_local_detector.analysis.posterior import (
     get_position_posterior,

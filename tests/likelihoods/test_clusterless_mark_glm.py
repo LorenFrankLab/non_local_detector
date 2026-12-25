@@ -2061,9 +2061,8 @@ def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d
 def test_silent_electrodes_compile_no_rate_map_solve(monkeypatch, track_1d):
     """Without a spike on any electrode there is no rate map to fit, and on an
     accelerator (forced on the CPU) none is made up for padding."""
-    monkeypatch.setattr(
-        clusterless_mark_glm, "_default_device_is_accelerator", lambda: True
-    )
+    for module in (clusterless_mark_glm, sorted_spikes_glm):
+        monkeypatch.setattr(module, "_default_device_is_accelerator", lambda: True)
     sorted_spikes_glm._newton_solve.clear_cache()
     encoding = fit_clusterless_mark_glm_encoding_model(
         track_1d["time"],
@@ -2081,9 +2080,9 @@ def test_fits_of_other_component_totals_share_the_compiled_solve(
 ):
     """On an accelerator (forced on the CPU) the rate maps, one per mark
     component, are padded to a shared count, here 8, so after a fit of 4
-    components in total a fit of 6 compiles only its marks' fit, which takes
-    the number of components requested. The padding maps are no part of the
-    encoding model, which is that of the 4 or 6 maps alone."""
+    components in total a fit of 6 does not compile the solve again. The padding
+    maps are no part of the encoding model, which is that of the 4 or 6 maps
+    alone."""
 
     def fits():
         sorted_spikes_glm._newton_solve.clear_cache()
@@ -2100,27 +2099,21 @@ def test_fits_of_other_component_totals_share_the_compiled_solve(
                         n_mark_components=n_mark_components,
                     )
                 )
-            # JAX 0.12 also compiles a trivial program per shape of a host
-            # array it uploads ("stage").
-            compiled.append(
-                set(programs) - {"jit(_fit_variational_mixture)", "jit(stage)"}
-            )
+            compiled.append(set(programs))
         return encodings, compiled
 
-    monkeypatch.setattr(
-        clusterless_mark_glm, "_default_device_is_accelerator", lambda: False
-    )
+    for module in (clusterless_mark_glm, sorted_spikes_glm):
+        monkeypatch.setattr(module, "_default_device_is_accelerator", lambda: False)
     own, compiled = fits()
     assert [sum(m.n_components for m in e["mark_mixtures"]) for e in own] == [4, 6]
     assert "jit(_newton_solve)" in compiled[1]
 
-    monkeypatch.setattr(
-        clusterless_mark_glm, "_default_device_is_accelerator", lambda: True
-    )
-    monkeypatch.setattr(clusterless_mark_glm, "padded_tile_count", lambda n: 8)
+    for module in (clusterless_mark_glm, sorted_spikes_glm):
+        monkeypatch.setattr(module, "_default_device_is_accelerator", lambda: True)
+    monkeypatch.setattr(sorted_spikes_glm, "padded_tile_count", lambda n: 8)
     padded, compiled = fits()
     assert "jit(_newton_solve)" in compiled[0]
-    assert compiled[1] == set()
+    assert "jit(_newton_solve)" not in compiled[1]
     for encoding, expected in zip(padded, own, strict=True):
         assert [len(c) for c in encoding["rate_coefficients"]] == [
             len(c) for c in expected["rate_coefficients"]

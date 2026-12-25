@@ -111,6 +111,7 @@ from non_local_detector.likelihoods.common import (
     host_floating,
     pad_rows,
     padded_repair_count,
+    padded_tile_count,
     poisson_row_log_likelihood,
     power_of_two_below,
     prepare_decode_rows,
@@ -120,6 +121,9 @@ from non_local_detector.likelihoods.common import (
     validate_encoding_contract,
     validate_population_lengths,
     validate_positive_int,
+)
+from non_local_detector.likelihoods.common.padding import (
+    _default_device_is_accelerator,
 )
 from non_local_detector.likelihoods.diffusion import (
     cached_eigenbasis,
@@ -1532,55 +1536,55 @@ def _float64_context() -> AbstractContextManager[Any]:
     )
 
 
-def _newton_direction(
-    hessian: jax.Array,
-    data_diagonal: jax.Array,
-    gradient: jax.Array,
-    *,
-    least_squares: bool,
+def _cholesky_direction(
+    hessian: jax.Array, data_diagonal: jax.Array, gradient: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
-    """Newton direction of one cell, solved in float64.
+    """Newton direction of one cell from float32 sums, solved in float64.
 
     Parameters
     ----------
     hessian : jax.Array, shape (n_coefficients, n_coefficients)
-        float64 Hessian of the cell's loss, positive semi-definite but for
-        rounding.
+        float64 Hessian of the cell's loss.
     data_diagonal : jax.Array, shape (n_coefficients,)
-        The data's part of its diagonal. The rest, the penalty, has no rounding
+        The data's part of the Hessian's diagonal, without the penalty. A
+        curvature that is tiny next to it cannot be told from the rounding
         of the sums over rows.
     gradient : jax.Array, shape (n_coefficients,)
         float64 gradient of the cell's loss.
-    least_squares : bool
-        False solves by a Cholesky factor, and gives NaN where the system may be
-        singular (``_GLM_MIN_CURVATURE``), so that the direction may be rounding.
-        True solves by eigendecomposition, which costs more, and leaves out the
-        combinations of coefficients without curvature
-        (``_GLM_NULL_EIGENVALUE``), so the direction is one of descent.
 
     Returns
     -------
     direction : jax.Array, shape (n_coefficients,)
-        ``-hessian^-1 @ gradient``.
+        ``-hessian^-1 @ gradient``; NaN where the system may be singular
+        (``_GLM_MIN_CURVATURE``), so that the direction may be rounding.
     singular : jax.Array, shape ()
-        Without ``least_squares``, whether the system may be singular; with it,
-        whether combinations were left out.
+        Whether the system may be singular.
     """
-    if not least_squares:
-        factor = jnp.linalg.cholesky(hessian)
+    factor = jnp.linalg.cholesky(hessian)
 
-        def solve(vector: jax.Array) -> jax.Array:
-            return jax.scipy.linalg.cho_solve((factor, True), vector)
+    def solve(vector: jax.Array) -> jax.Array:
+        return jax.scipy.linalg.cho_solve((factor, True), vector)
 
-        # Inverse iteration from an arbitrary vector: the second step lengthens it
-        # by about one over the smallest curvature, relative to the data's.
-        scale = jnp.sqrt(data_diagonal)
-        start = jnp.asarray(np.random.default_rng(0).normal(size=gradient.shape))
-        once = scale * solve(scale * start)
-        twice = scale * solve(scale * once)
-        # False also where the factorization failed: its factor is NaN.
-        resolved = jnp.linalg.norm(_GLM_MIN_CURVATURE * twice) <= jnp.linalg.norm(once)
-        return jnp.where(resolved, -solve(gradient), jnp.nan), ~resolved
+    # Inverse iteration from an arbitrary vector: the second step lengthens it
+    # by about one over the smallest curvature, relative to the data's.
+    scale = jnp.sqrt(data_diagonal)
+    start = jnp.asarray(np.random.default_rng(0).normal(size=gradient.shape))
+    once = scale * solve(scale * start)
+    twice = scale * solve(scale * once)
+    # False also where the factorization failed: its factor is NaN.
+    resolved = jnp.linalg.norm(_GLM_MIN_CURVATURE * twice) <= jnp.linalg.norm(once)
+    return jnp.where(resolved, -solve(gradient), jnp.nan), ~resolved
+
+
+def _least_squares_direction(
+    hessian: jax.Array, gradient: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Newton direction of one cell from float64 sums, by eigendecomposition.
+
+    As ``_cholesky_direction``, but it costs more and leaves out the combinations
+    of coefficients without curvature (``_GLM_NULL_EIGENVALUE``), so the direction
+    is one of descent. ``singular`` is whether any were left out.
+    """
     diagonal = jnp.diagonal(hessian)
     # With a unit diagonal, a coefficient with little exposure is not taken for
     # an undetermined one.
@@ -1840,7 +1844,9 @@ class _NewtonState(NamedTuple):
     loss: jax.Array  # per unit of exposure, as the gradient
     gradient: jax.Array
     active: jax.Array  # may take another step
-    singular: jax.Array  # had such a system, as ``_newton_direction`` reports it
+    # In float32, stopped at a system that may be singular; in float64, a step left
+    # out combinations of coefficients.
+    singular: jax.Array
     n_steps: jax.Array  # shape ()
 
 
@@ -1851,7 +1857,6 @@ class _NewtonState(NamedTuple):
         "cells_per_chunk",
         "hessian_rows",
         "solve_chunk",
-        "least_squares",
     ),
 )
 def _newton_solve(
@@ -1871,14 +1876,17 @@ def _newton_solve(
     cells_per_chunk: int,
     hessian_rows: int,
     solve_chunk: int,
-    least_squares: bool,
 ) -> _NewtonState:
     """Take every cell's damped Newton steps in one compiled call.
 
     See ``fit_poisson_regressions`` for the method. Call inside
     ``_float64_context()``: the sums over rows are in the precision of
     ``design_matrix``, ``spikes`` and ``weights``; the penalty, the systems and
-    the step tests are float64, and the coefficients float32 values.
+    the step tests are float64, and the coefficients float32 values. That
+    precision also sets how the systems are solved. Rounding of float32 sums hides
+    which combinations of coefficients have no curvature, so there a cell stops at
+    a system that may be singular (``_cholesky_direction``). In float64 the steps
+    leave those combinations out (``_least_squares_direction``).
 
     Parameters
     ----------
@@ -1911,10 +1919,6 @@ def _newton_solve(
         Block sizes of the sums (``_row_blocks``, ``_hessian_layout``).
     solve_chunk : int
         Newton systems solved together.
-    least_squares : bool
-        As in ``_newton_direction``: False stops a cell at a system that may be
-        singular; True needs float64 inputs, as rounding of float32 sums hides
-        which combinations of coefficients have no curvature.
 
     Returns
     -------
@@ -1975,7 +1979,7 @@ def _newton_solve(
     def directions(
         coefficients: jax.Array, gradient: jax.Array
     ) -> tuple[jax.Array, jax.Array]:
-        """``_newton_direction`` of every cell, ``solve_chunk`` at a time."""
+        """Newton direction of every cell, ``solve_chunk`` at a time."""
         data_hessian = _poisson_hessian_sums(
             design_matrix,
             weights,
@@ -1988,11 +1992,10 @@ def _newton_solve(
         def solve(cell: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
             data_hessian, gradient = cell
             hessian = data_hessian.astype(jnp.float64) + 2.0 * penalty_matrix
-            return _newton_direction(
-                hessian / weight_sum,
-                jnp.diagonal(data_hessian) / weight_sum,
-                gradient,
-                least_squares=least_squares,
+            if dtype == jnp.float64:
+                return _least_squares_direction(hessian / weight_sum, gradient)
+            return _cholesky_direction(
+                hessian / weight_sum, jnp.diagonal(data_hessian) / weight_sum, gradient
             )
 
         return cast(
@@ -2008,8 +2011,7 @@ def _newton_solve(
     def newton_step(state: _NewtonState) -> _NewtonState:
         direction, singular = directions(state.coefficients, state.gradient)
         slope = jnp.sum(state.gradient * direction, axis=1)
-        # A system that was not solved has a NaN direction, and so slope. With
-        # ``least_squares`` a singular one is solved.
+        # A system that was not solved has a NaN direction, and so slope.
         solved = jnp.isfinite(slope)
 
         def try_step(tried: tuple[Any, ...]) -> tuple[Any, ...]:
@@ -2392,11 +2394,9 @@ def _fit_poisson_regressions(
         spikes: np.ndarray | jax.Array,
         spike_sum: jax.Array,
         init: np.ndarray,
-        *,
-        least_squares: bool,
+        dtype: type[np.floating],
     ) -> _NewtonState:
-        """Fit cells by float32 sums and Cholesky, or float64 and least squares."""
-        dtype = np.float64 if least_squares else np.float32
+        """Fit cells with the sums over rows in ``dtype``."""
         design, counts, exposure, block_rows = _row_blocks(
             design_matrix.astype(dtype, copy=False),
             spikes.astype(dtype, copy=False),
@@ -2423,12 +2423,20 @@ def _fit_poisson_regressions(
             solve_chunk=power_of_two_below(
                 _GLM_SOLVE_CHUNK_BYTES // (8 * n_coefficients**2)
             ),
-            least_squares=least_squares,
         )
         return cast(_NewtonState, jax.device_get(state))
 
     with _float64_context():
-        fit = solve(spikes, spike_sum, init, least_squares=False)
+        if _default_device_is_accelerator():
+            # Repeats of the last cell bring their number to one of a few, so that
+            # fits of other numbers of cells share the compiled solve.
+            padding = padded_tile_count(n_cells) - n_cells
+            if padding:
+                chosen = np.pad(np.arange(n_cells), (0, padding), mode="edge")
+                spikes, spike_sum = spikes[chosen], spike_sum[chosen]
+                init = init[chosen]
+        fit = solve(spikes, spike_sum, init, np.float32)
+        fit = jax.tree.map(lambda x: x[:n_cells] if x.ndim else x, fit)
         suspect = np.flatnonzero(fit.singular)
         if suspect.size:
             # The cells that stopped at a system that may be singular, again from
@@ -2436,9 +2444,7 @@ def _fit_poisson_regressions(
             # number to a power of two, so that few shapes compile.
             n_solved = padded_repair_count(suspect.size)
             chosen = np.pad(suspect, (0, n_solved - suspect.size), mode="edge")
-            refit = solve(
-                spikes[chosen], spike_sum[chosen], init[chosen], least_squares=True
-            )
+            refit = solve(spikes[chosen], spike_sum[chosen], init[chosen], np.float64)
             fit = jax.tree.map(np.array, fit)  # writable copies
             for whole, part in zip(fit, refit, strict=True):
                 if whole.ndim:  # not the number of steps

@@ -96,7 +96,6 @@ from non_local_detector.likelihoods.common import (
     own_rows,
     pad_rows,
     padded_sample_count,
-    padded_tile_count,
     prepare_decode_rows,
     require_position,
     select_spike_rows,
@@ -109,6 +108,9 @@ from non_local_detector.likelihoods.common import (
     validate_positive_int,
     validate_spike_feature_pair,
     weighted_mean_rate,
+)
+from non_local_detector.likelihoods.common.padding import (
+    _default_device_is_accelerator,
 )
 from non_local_detector.likelihoods.encoding_model import ClusterlessEncodingModel
 from non_local_detector.likelihoods.gmm import estimate_log_gaussian_prob
@@ -727,22 +729,6 @@ def _map_in_threads(
         return list(pool.map(call, items))
 
 
-def _default_device_is_accelerator() -> bool:
-    """Whether ``jnp.asarray`` places new arrays on an accelerator.
-
-    It follows ``jax.default_device``, so on a GPU host a fit inside
-    ``jax.default_device(cpu)`` takes the CPU paths: the probe mixture's
-    routes, and the mark fits' turns on the accelerator
-    (``_accelerator_turn``) and padding. It reads the configuration rather
-    than placing an array: the initial fits ask from worker threads before
-    they take their turn on the accelerator.
-    """
-    device = jax.config.jax_default_device  # type: ignore[attr-defined]  # config option registered dynamically by JAX
-    if device is None:
-        return jax.default_backend() != "cpu"
-    return (device if isinstance(device, str) else device.platform) != "cpu"
-
-
 _ACCELERATOR_LOCK = threading.Lock()
 
 
@@ -1359,13 +1345,9 @@ def fit_clusterless_mark_glm_encoding_model(
         sample_weights=weights[support.indices],
     )
     emission_design_info = prepared.emission_design_info
-    cell_counts = event_counts(prepared.sample_cells, prepared.n_position_cells)
-    if n_maps and _default_device_is_accelerator():
-        # A refit's mixtures can have another total number of components.
-        # Maps without events, after the mixtures', bring it to one of a few
-        # sizes, so the fits share the compiled solve; none is read below.
-        cell_counts = pad_rows(cell_counts, padded_tile_count(n_maps))
-    device_coefficients = fit_prepared_rate_maps(prepared, cell_counts)
+    device_coefficients = fit_prepared_rate_maps(
+        prepared, event_counts(prepared.sample_cells, prepared.n_position_cells)
+    )
     # Each map is clamped at its largest rate over the training positions, so
     # no map extrapolates above it where the fit had no data.
     caps = training_rate_caps(
@@ -1376,7 +1358,7 @@ def fit_clusterless_mark_glm_encoding_model(
         capped_rates(
             glm_rates(prepared.emission_predict_matrix, device_coefficients), caps
         )
-    )[:, :n_maps]
+    )
     coefficients = np.asarray(device_coefficients)
     rate_coefficients: list[np.ndarray | jax.Array | None] = []
     log_rate_maps: list[np.ndarray | None] = []
