@@ -1585,7 +1585,8 @@ def _least_squares_direction(
 
     As ``_cholesky_direction``, but it costs more and leaves out the combinations
     of coefficients without curvature (``_GLM_NULL_EIGENVALUE``), so the direction
-    is one of descent. ``singular`` is whether any were left out.
+    is one of descent and the shortest that solves the system. ``singular`` is
+    whether any were left out.
     """
     diagonal = jnp.diagonal(hessian)
     # With a unit diagonal, a coefficient with little exposure is not taken for
@@ -1597,7 +1598,14 @@ def _least_squares_direction(
     direction = -scale * (
         eigenvectors @ (inverse * (eigenvectors.T @ (scale * gradient)))
     )
-    return direction, jnp.any(null)
+    # That is shortest in the scaled coefficients. In the coefficients themselves it
+    # can still move far along the combinations left out: their float32 rounding would
+    # change the exposed rows' rates, and the rates elsewhere would be extreme. The
+    # eigenvalues ascend, so these combinations are the first columns, and an
+    # orthonormal basis of them the first columns of Q.
+    left_out = jnp.where(null, scale[:, None] * eigenvectors, 0.0)
+    basis = jnp.where(null, jnp.linalg.qr(left_out)[0], 0.0)
+    return direction - basis @ (basis.T @ direction), jnp.any(null)
 
 
 @partial(jax.jit, static_argnames=("block_rows",))

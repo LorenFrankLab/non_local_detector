@@ -1142,6 +1142,23 @@ class TestBatchedPoissonRegression:
         np.testing.assert_array_equal(reported, ~is_definite)
         assert np.all(np.sum(direction * gradient, axis=1) < 0.0)  # descent
 
+    def test_least_squares_direction_is_the_shortest_solution(self):
+        """Two rows and four coefficients of unlike scales: many directions solve
+        the system. A longer one than the shortest, which the unit diagonal the
+        system is scaled to would favor, moves the log rate of a row without
+        exposure further and can overflow it."""
+        design_matrix = np.array([[1.0, 0.3, -0.2, 0.0], [1.0, -0.5, 0.4, 0.1]])
+        weights = np.array([0.25, 0.75])
+        log_rate_change = np.array([1.0, -2.0])
+        hessian = (design_matrix.T * weights) @ design_matrix
+        gradient = -design_matrix.T @ (weights * log_rate_change)
+        direction, singular = _directions(
+            sorted_spikes_glm._least_squares_direction, hessian[None], gradient[None]
+        )
+        assert singular.tolist() == [True]
+        shortest = np.linalg.pinv(design_matrix) @ log_rate_change
+        assert_finite_allclose(direction[0], shortest, FLOAT64_RELATIVE)
+
     def test_one_singular_cell_does_not_change_the_others(self, newton_solves):
         """One cell's Newton system is singular: it starts above the rate
         floor on the last sixth of the track only, where the intercept and
@@ -1744,6 +1761,40 @@ def test_encoding_fit_solves_all_cells_in_one_call(
     assert len(calls) == 1
     assert calls[0][0] == n_cells
     assert encoding["coefficients"].shape[0] == n_cells
+
+
+def test_position_without_exposure_does_not_change_the_fitted_rates():
+    """Two exposed positions 0.1 mm apart, without a penalty, leave a combination of
+    the three coefficients undetermined. Only the log rate at a third position,
+    of zero weight, depends on it. A Newton direction that moved far along that
+    combination would overflow the rate there and stop the fit short of the exposed
+    positions' own rates, 1 and 4 Hz."""
+    env = Environment(environment_name="", place_bin_size=2.0)
+    env.fit_place_grid(np.linspace(0, 20, 201)[:, None], infer_track_interior=False)
+    exposed = np.array([[19.99], [20.0]])
+    position = np.repeat(np.concatenate([exposed, [[0.0]]]), 1000, axis=0)
+    weights = np.repeat([1.0, 1.0, 0.0], 1000)
+    spike_times = np.concatenate(
+        [np.linspace(0.5, 9.5, 10), np.linspace(10.2, 19.8, 40)]
+    )
+    with pytest.warns(NumericalWarning, match="singular"):
+        model = fit_sorted_spikes_glm_encoding_model(
+            np.arange(len(position)) * 0.01,
+            position,
+            [spike_times],
+            env,
+            weights=weights,
+            emission_knot_spacing=10.0,
+            l2_penalty=0.0,
+            disable_progress_bar=True,
+        )
+    design = make_spline_predict_matrix(model["emission_design_info"], exposed)
+    np.testing.assert_allclose(
+        np.asarray(design @ model["coefficients"].T)[:, 0],
+        np.log([1.0, 4.0]),
+        rtol=0,
+        atol=FLOAT64_OPTIMUM_LOG_RATE_ATOL,
+    )
 
 
 class TestFitGLMEncodingModel:
