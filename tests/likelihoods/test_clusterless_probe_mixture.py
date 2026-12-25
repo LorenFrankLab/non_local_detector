@@ -3909,6 +3909,8 @@ def test_batched_e_step_ignores_the_rates_of_padding_components(rate):
         pytest.param(16, 32, 64, 32, True, 16, id="32-channel shanks (RS58, gio053)"),
         pytest.param(16, 32, 128, 32, True, 16, id="32 channels, 128 components"),
         pytest.param(16, 8, 64, 8, True, 16, id="8 channels (hc3)"),
+        pytest.param(16, 4, 512, 4, True, 8, id="4 channels, 512 components"),
+        pytest.param(16, 8, 1280, 8, True, 4, id="8 channels, 1280 components"),
         pytest.param(1, 384, 64, 384, True, 1, id="384 channels, full support"),
     ],
 )

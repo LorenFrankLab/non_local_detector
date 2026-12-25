@@ -4217,13 +4217,14 @@ def _batch_e_step_statistics(
             ),
         )
 
-    # Float64 elements of one block's workspace: its statistics' (the weighted
-    # responsibilities and either the deviations and channel-pair products,
+    # Float64 elements of one block's workspace: its statistics' (the
+    # (2 block, K) cell-run entries and their sums, which outgrow the weighted
+    # responsibilities, and either the deviations and channel-pair products,
     # with the matrix holding both, or three (block, K, c_loc) deviation
     # arrays and the parts' scatter products), or its scoring's where larger
     # (the channel-pair densities take only the products). A chunk of blocks
     # takes as many workspaces.
-    workspace = block * n_components + (
+    workspace = 4 * block * n_components + (
         2 * block * (n_channels + len(row))
         if one_pass
         else 3 * block * n_components * c_loc + splits * n_components * c_loc**2
