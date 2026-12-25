@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Clusterless decoding: the background mark density is computed in blocks
+
+- **Changed:** `MarkReference.log_density`, the background density `q(mark)` of every clusterless likelihood and the No-Spike state, works through the marks in blocks of about a million values instead of in temporary arrays the size of all the marks. Results are bit-identical, except that float64 marks broadcast along spikes (`np.broadcast_to`) can differ by float64 rounding. On the host, 500,000 spikes take about 91 ms instead of 198 ms on 32 channels and 26 ms instead of 30 ms on 4, and one electrode of 572,282 spikes on 32 channels takes 21 MB of working memory instead of 440 MB. While another thread of the process keeps running Python code it is slower than before (400,000 spikes on 32 channels: 0.7 s instead of 0.25 s).
+- Speed (A100, JAX 0.9.0, two rounds alternating with main), warm `predict` of a whole recording: `clusterless_probe_mixture` 9.7-9.9 → 8.7-9.0 s on gio053 (4.0 million spikes) and 15.7-15.8 → 15.2-15.5 s on RS58, unchanged on hc3_468; on gio053, `clusterless_gmm` 12.0-12.2 → 11.0-11.1 s and `clusterless_mark_glm` 11.6-12.1 → 11.0-11.2 s. The peak memory of a whole decode is unchanged.
+
 ### Clusterless GMM: the electrodes' k-means run on threads
 
 - **Changed:** fitting a `clusterless_gmm` encoding model started each electrode's EM from a scikit-learn k-means that ran on one core while the device waited: 26-30 s of a 39-45 s refit of a Neuropixels probe split into 10 groups of 31-32 channels, or of 12 shanks of 8 channels. Up to four electrodes' k-means now run at once (BLAS single-threaded meanwhile), and EM fits the electrodes in order as their labels arrive.
