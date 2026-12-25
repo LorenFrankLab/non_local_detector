@@ -4451,6 +4451,7 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     device_m_step,
     monkeypatch,
     em_runs,
+    rate_map_counts,
 ):
     """With Gaussian components whose mark M-step needs only sums over the spikes, the
     E-step on an accelerator (forced on the CPU) returns the M-step's sums and the
@@ -4467,7 +4468,13 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     shank only, whose batch keeps its noise variance and a floor of 1 while the
     full-support batch resets it and floors at ``mark_reg_covar``) take the device
     mark M-step from the float64 sums; low-rank components, which span all channels,
-    with or without measured noise, take the host M-step from them."""
+    with or without measured noise, take the host M-step from them.
+
+    The accelerator pads a batch to the requested components. A shank whose batch
+    has the host's shape is compared as above. The small shank of a mixed run is
+    padded from one or two components to four, which rounds its float32 sums
+    differently: its fit is compared as the other padded fits are
+    (``_assert_same_rate_map_inputs``, ``_assert_same_fit``)."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     # The reference takes the host M-step also where the spikes are on an
@@ -4475,6 +4482,8 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = _fit_local_support_probe(mixed, **options)
     assert not em_runs[-1]._device_statistics
+    host_shapes = [batch.columns.shape for batch in em_runs[-1].batches]
+    n_host_fits = len(rate_map_counts)
     assert [m.all_full_support for m in host["mark_mixtures"]] == full_support
 
     calls = []
@@ -4508,18 +4517,28 @@ def test_fit_with_device_statistics_matches_the_host_fit(
         host["em_diagnostics"]["train_log_likelihood"],
         **REGROUPED_FLOAT32,
     )
-    for from_device, from_host in zip(
-        device["mark_mixtures"], host["mark_mixtures"], strict=True
-    ):
+    # One batch per shank, in order.
+    same_shape = [
+        batch.columns.shape == shape
+        for batch, shape in zip(run.batches, host_shapes, strict=True)
+    ]
+    assert same_shape == ([True, False] if mixed else [True])
+    if mixed:
+        _assert_same_rate_map_inputs(
+            rate_map_counts[n_host_fits:], rate_map_counts[:n_host_fits]
+        )
+        _assert_same_fit(device, host, float32_rounding=True)
+    for shank in np.flatnonzero(same_shape):
         _assert_mixtures_match(
-            from_device,
-            from_host,
+            device["mark_mixtures"][shank],
+            host["mark_mixtures"][shank],
             of_largest=float(np.finfo(np.float32).eps),
         )
-    for from_device, from_host in zip(
-        device["log_rate_maps"], host["log_rate_maps"], strict=True
-    ):
-        np.testing.assert_allclose(from_device, from_host, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(
+            device["log_rate_maps"][shank],
+            host["log_rate_maps"][shank],
+            **FLOAT64_ROUNDING,
+        )
 
 
 def test_full_support_device_fit_resolves_small_eigenvalues_next_to_large_ones(
