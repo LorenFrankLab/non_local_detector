@@ -25,6 +25,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     fit_poisson_regression,
     fit_poisson_regressions,
     fit_sorted_spikes_glm_encoding_model,
+    glm_rates,
     make_spline_design_matrix,
     make_spline_predict_matrix,
     predict_sorted_spikes_glm_log_likelihood,
@@ -1853,6 +1854,15 @@ def test_design_and_counts_may_be_on_different_devices():
     subprocess.run(
         [sys.executable, "-c", _TWO_DEVICES_CHECK], env=env, check=True, timeout=120
     )
+
+
+def test_rates_where_the_fit_had_no_exposure_are_finite():
+    """A log rate past float32's range gives its largest rate, which counts for
+    nothing times zero exposure; other rates are the exponentials."""
+    design = jnp.array([[1.0, 0.0], [1.0, 1.0], [1.0, 1000.0]])
+    rates = glm_rates(design, jnp.array([[0.5, 1.0]]))[:, 0]
+    np.testing.assert_array_equal(rates[:2], jnp.exp(jnp.array([0.5, 1.5])))
+    assert rates[2] == np.finfo(np.asarray(rates).dtype).max
 
 
 class TestFitGLMEncodingModel:

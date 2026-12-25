@@ -250,6 +250,11 @@ def host_rate_map_design(
     return (values(host_spline_predict_matrix(design_info, position)),)
 
 
+def _finite_rate(rate: jax.Array) -> jax.Array:
+    """``rate`` in Hz, at least ``RATE_EPS_HZ`` and at most its dtype's largest value."""
+    return jnp.clip(rate, min=RATE_EPS_HZ, max=np.finfo(rate.dtype).max)
+
+
 @jax.jit
 def glm_rates(
     design: "jax.Array | StencilDesign", coefficients: jax.Array
@@ -268,8 +273,10 @@ def glm_rates(
     Returns
     -------
     rates : jax.Array, shape (n_rows, n_cells)
-        Hz. The products request HIGHEST precision, so CUDA does not use TF32
-        and non-local place fields agree with the local rates.
+        Hz, and finite: nothing holds down a rate where the fit had no exposure,
+        and an infinite one times zero exposure would be NaN. The products request
+        HIGHEST precision, so CUDA does not use TF32 and non-local place fields
+        agree with the local rates.
     """
     if isinstance(design, StencilDesign):
         grid = jnp.matmul(
@@ -283,7 +290,7 @@ def glm_rates(
             )
     else:
         linear = jnp.matmul(design, coefficients.T, precision=jax.lax.Precision.HIGHEST)
-    return jnp.clip(jnp.exp(linear), min=RATE_EPS_HZ, max=None)
+    return _finite_rate(jnp.exp(linear))
 
 
 @jax.jit
@@ -299,9 +306,7 @@ def _local_glm_log_likelihood(
     rate = optimization_barrier(
         jnp.exp(jnp.matmul(design, coefficients.T, precision=jax.lax.Precision.HIGHEST))
     )
-    rate = optimization_barrier(
-        capped_rates(jnp.clip(rate, min=RATE_EPS_HZ, max=None), rate_caps)
-    )
+    rate = optimization_barrier(capped_rates(_finite_rate(rate), rate_caps))
     expected = optimization_barrier(rate * durations[:, None])
     return cast(jax.Array, poisson_row_log_likelihood(counts, expected))
 
