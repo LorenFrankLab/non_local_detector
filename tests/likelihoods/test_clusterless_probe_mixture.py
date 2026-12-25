@@ -35,7 +35,6 @@ from non_local_detector.likelihoods.clusterless_probe_mixture import (
     fit_clusterless_probe_mixture_encoding_model,
     predict_clusterless_probe_mixture_log_likelihood,
 )
-from non_local_detector.likelihoods.common import RATE_EPS_HZ
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
 from non_local_detector.likelihoods.probe_geometry import (
     COPIED_CONTACT_MIN_CORRELATION,
@@ -1535,6 +1534,30 @@ def test_cell_count_matrix_joins_device_counts_on_the_device():
     assert device.dtype == jnp.float64
     assert device.devices() == device_counts[0].devices()
     np.testing.assert_array_equal(np.asarray(device), expected)
+
+
+def test_host_cell_count_matrix_is_built_once():
+    """The matrix is large with many position cells, so no unpadded copy of it
+    is made on the way."""
+    import tracemalloc
+    import types
+
+    n_cells, n_components = 10_000, 25
+    run = types.SimpleNamespace(
+        _templates=[types.SimpleNamespace(n_components=n_components)] * 4,
+        n_padded_maps=4 * n_components,
+    )
+    statistics = [
+        types.SimpleNamespace(cell_counts=np.ones((n_cells, n_components)))
+        for _ in range(4)
+    ]
+    tracemalloc.start()
+    try:
+        matrix = clusterless_probe_mixture._EMRun._cell_count_matrix(run, statistics)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1.5 * matrix.nbytes
 
 
 def _initial_probe_mixture(
@@ -5204,12 +5227,12 @@ def test_rate_maps_are_not_padded_on_the_cpu(monkeypatch, em_runs):
     assert [run.cell_rates.shape[1] for run in runs] == n_maps
 
 
-def test_padding_rate_maps_stay_at_the_floor_at_extrapolated_parameters(
+def test_padding_rate_maps_have_no_rate_at_extrapolated_parameters(
     monkeypatch, em_runs
 ):
     """SQUAREM scores the parameter vectors it extrapolates
-    (``set_parameters``): there too the padding maps are at the rate floor
-    and the penalized log likelihood is the unpadded run's."""
+    (``set_parameters``): there too the padding maps have rate 0 and the
+    penalized log likelihood is the unpadded run's."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
@@ -5221,7 +5244,7 @@ def test_padding_rate_maps_stay_at_the_floor_at_extrapolated_parameters(
     padded = run._e_step_at(vector)
     rates = np.asarray(run.cell_rates)
     assert rates.shape[1] == run.n_padded_maps == 24 > n_maps
-    np.testing.assert_allclose(rates[:, n_maps:], RATE_EPS_HZ, **FLOAT32_RELATIVE)
+    np.testing.assert_array_equal(rates[:, n_maps:], 0.0)
 
     run.n_padded_maps = n_maps
     own = run._e_step_at(vector.copy())
@@ -5236,12 +5259,12 @@ def test_padding_rate_maps_change_nothing(
     device_statistics, monkeypatch, em_runs, rate_maps_solved_to_optimum
 ):
     """The padding maps that give the EM runs one count of rate maps are no
-    part of the fit: they are at the rate floor, so the expected count and
-    with it the training and validation log likelihoods are those of the maps alone, as
-    are the coefficients, their penalty, the parameter vector and the rate
-    caps. Against the fit of unpadded runs, to float32 rounding (a sum over
-    more maps rounds differently); the rate maps are compared at their
-    optima."""
+    part of the fit: they have no spikes and rate 0, so the expected
+    count and the training and validation log likelihoods are those of the
+    maps alone, as are the coefficients, their penalty, the parameter vector
+    and the rate caps. Against the fit of unpadded runs, to float32 rounding
+    (a sum over more maps rounds differently); the rate maps are compared at
+    their optima."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
@@ -5260,9 +5283,7 @@ def test_padding_rate_maps_change_nothing(
     assert run._device_statistics == device_statistics
     n_maps = sum(m.n_components for m in run.fitted)
     assert run.cell_rates.shape[1] == run.n_padded_maps == 24
-    np.testing.assert_allclose(
-        np.asarray(run.cell_rates)[:, n_maps:], RATE_EPS_HZ, **FLOAT32_RELATIVE
-    )
+    np.testing.assert_array_equal(np.asarray(run.cell_rates)[:, n_maps:], 0.0)
     assert len(run.coefficients) == n_maps == 14
     assert run.parameters().size == n_maps * run.coefficients.shape[1] + sum(
         cpm._mixture_vector_size(mixture) for mixture in run.fitted

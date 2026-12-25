@@ -2740,7 +2740,7 @@ def _expected_count(cell_rates: jax.Array, cell_exposure: jax.Array) -> jax.Arra
     Parameters
     ----------
     cell_rates : jax.Array, shape (n_cells, n_padded_maps)
-        Rates in Hz, the rate floor for the padding maps.
+        Rates in Hz, 0 for the padding maps.
     cell_exposure : jax.Array, shape (n_cells,)
         float64 exposure of each cell, in seconds.
 
@@ -4670,7 +4670,7 @@ class _EMRun:
 
         self._n_electrodes = len(spike_times)
         # Rates of the rate maps at the position cells, (n_cells,
-        # n_padded_maps); on the device once fitted.
+        # n_padded_maps), 0 for the padding maps; on the device once fitted.
         self.cell_rates: np.ndarray | jax.Array
         self.mean_rates: list[float] = []
         self.fitted_indices: list[int] = []
@@ -5189,15 +5189,15 @@ class _EMRun:
             columns[: sum(n_components)] = np.flatnonzero(is_map)
             with _float64_context():
                 return cast(jax.Array, _device_count_matrix(tuple(counts), columns))
-        return pad_rows(
-            np.concatenate(
-                [
+        n_padding = self.n_padded_maps - sum(n_components)
+        return np.concatenate(
+            [
+                *(
                     np.asarray(c[:, :n], dtype=np.float64).T
                     for c, n in zip(counts, n_components, strict=True)
-                ],
-                axis=0,
-            ),
-            self.n_padded_maps,
+                ),
+                np.zeros((n_padding, counts[0].shape[0])),
+            ]
         )
 
     def component_mass(self, fit_idx: int) -> np.ndarray:
@@ -5233,18 +5233,29 @@ class _EMRun:
             warn_on_nonconvergence=warn,
         )
         self.coefficients = np.asarray(coef)[: self._n_maps]
-        self.cell_rates = self._rates(self.prepared.emission_design_matrix)
+        self._update_cell_rates()
 
     def _padded_coefficients(self) -> np.ndarray:
         """``coefficients`` with the padding maps after them, (n_padded_maps, n_coefficients).
 
         A padding map is constant at the rate floor, the fit to no spikes, so
-        solving it again leaves it there, and it adds next to nothing to the
-        expected count (``RATE_EPS_HZ`` times the exposure).
+        solving it again leaves it there.
         """
         padded = pad_rows(self.coefficients, self.n_padded_maps)
         padded[len(self.coefficients) :, 0] = LOG_RATE_EPS_HZ
         return padded
+
+    def _update_cell_rates(self) -> None:
+        """Set the rates at the position cells from ``coefficients``.
+
+        The padding maps' are 0, not the rate floor, which would count in the
+        expected count. Runs without padding, as on the CPU, skip that step.
+        """
+        rates = self._rates(self.prepared.emission_design_matrix)
+        n_maps = len(self.coefficients)
+        if self.n_padded_maps > n_maps:
+            rates = jnp.where(np.arange(self.n_padded_maps) < n_maps, rates, 0)
+        self.cell_rates = rates
 
     def _rates(self, design: jax.Array) -> jax.Array:
         """float32 rates at ``design``'s rows, (n_rows, n_padded_maps), on the device."""
@@ -5626,7 +5637,7 @@ class _EMRun:
             coefficients = coefficients.astype(self.coefficients.dtype)
         self.fitted = fitted
         self.coefficients = coefficients
-        self.cell_rates = self._rates(self.prepared.emission_design_matrix)
+        self._update_cell_rates()
         self._current_vector = vector
         self._e_step_result = None
 
