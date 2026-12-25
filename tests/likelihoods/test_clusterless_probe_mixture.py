@@ -5786,7 +5786,8 @@ def test_device_statistics_batch_pads_to_the_requested_component_count(
 def test_electrode_padding_never_splits_a_batch(monkeypatch):
     """Nine electrodes, which pad to ten, share one batch where their own
     position-cell counts are exactly at the budget, and split by component count
-    one byte under it."""
+    one byte under it. The batch takes the tenth electrode only where the
+    padded counts fit the budget too."""
     import types
 
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
@@ -5804,13 +5805,19 @@ def test_electrode_padding_never_splits_a_batch(monkeypatch):
         cpm._batch_signature(mixture, by_components=by_components)
         for by_components in (False, True)
     )
-    own_bytes = 9 * 100 * 8 * np.dtype(np.float64).itemsize
-    for budget, shared in ((own_bytes, True), (own_bytes - 1, False)):
+    electrode_bytes = 100 * 8 * np.dtype(np.float64).itemsize
+    for budget, n_electrodes in (
+        (10 * electrode_bytes, 10),
+        (10 * electrode_bytes - 1, 9),
+        (9 * electrode_bytes, 9),
+        (9 * electrode_bytes - 1, None),
+    ):
         monkeypatch.setattr(cpm, "_CELL_ARRAY_BYTES", budget)
         shapes = cpm._shared_batch_shapes([run])
-        assert (joined in shapes) == shared
         assert split in shapes
-        assert {shape.n_electrodes for shape in shapes.values()} == {10}
+        assert (joined in shapes) == (n_electrodes is not None)
+        if n_electrodes is not None:
+            assert shapes[joined].n_electrodes == n_electrodes
 
 
 def test_fits_of_nine_and_ten_electrodes_share_the_training_e_step(monkeypatch):

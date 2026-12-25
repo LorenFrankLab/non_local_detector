@@ -5941,7 +5941,7 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
 class _BatchShape(NamedTuple):
     """Sizes of a batch's device-statistics E-step call, which the runs share."""
 
-    n_electrodes: int  # padded (``padded_tile_count``)
+    n_electrodes: int  # with any padding ones (``_shared_batch_shapes``)
     n_blocks: int  # filled E-step blocks of ``block`` rows
     block: int  # rows per E-step block
     n_channels: int
@@ -5955,16 +5955,14 @@ def _batch_shape(
 
     Its blocks take the rows of the runs' largest electrode, and its block
     count is of those rows; its channels and component count are the most of
-    any of the fits, each taken on its own. The electrodes and components (at
-    least ``least_components``) are padded (``padded_tile_count``), so fits
-    whose counts pad to one size, such as 9 and 10 electrodes, share the
-    compiled training E-step.
+    any of the fits, each taken on its own. The components (at least
+    ``least_components``) are padded (``padded_tile_count``).
     """
     fits = [fit for run in run_fits for fit in run]
     spikes = [[len(fit.marks_whitened) for fit in run] for run in run_fits]
     block = max(map(_batch_block, spikes))
     return _BatchShape(
-        n_electrodes=padded_tile_count(max(map(len, run_fits))),
+        n_electrodes=max(map(len, run_fits)),
         n_blocks=max(sum(_batch_layout(n, block).n_blocks) for n in spikes),
         block=block,
         n_channels=max(fit.mixture.n_channels for fit in fits),
@@ -5984,8 +5982,10 @@ def _shared_batch_shapes(runs: list[_EMRun]) -> dict[tuple[Any, ...], _BatchShap
     every electrode of its batch to them, and the E-step holds a few arrays
     of that size. Only then is its signature without component counts a
     key; past it the signature's batches split by padded component count,
-    as on the host route. The electrodes count without the batch's padding
-    ones, so padding never splits a batch. The choice can change between folds
+    as on the host route. The electrodes are then padded too
+    (``padded_tile_count``) where the padded counts stay within the budget,
+    so fits of 9 and 10 electrodes share the compiled training E-step;
+    padding never splits a batch. The choice can change between folds
     only near the budget: with the electrodes that have spikes, or, where tiles
     fit more than requested, with the largest fitted count. A batch of every
     count takes at least the requested one, whatever its fits kept.
@@ -6003,17 +6003,24 @@ def _shared_batch_shapes(runs: list[_EMRun]) -> dict[tuple[Any, ...], _BatchShap
                 fits.setdefault(signature, [[] for _ in runs])[index].append(fit)
         return fits
 
+    def counts_fit(shape: _BatchShape) -> bool:
+        n_counts = shape.n_electrodes * n_cells * shape.n_components
+        return n_counts * np.dtype(np.float64).itemsize <= _CELL_ARRAY_BYTES
+
+    def padded(shape: _BatchShape) -> _BatchShape:
+        wider = shape._replace(n_electrodes=padded_tile_count(shape.n_electrodes))
+        return wider if counts_fit(wider) else shape
+
     split = {
         signature: _batch_shape(run_fits)
         for signature, run_fits in grouped(by_components=True).items()
     }
-    joined = {}
-    for signature, run_fits in grouped(by_components=False).items():
-        shape = _batch_shape(run_fits, requested)
-        n_counts = max(map(len, run_fits)) * n_cells * shape.n_components
-        if n_counts * np.dtype(np.float64).itemsize <= _CELL_ARRAY_BYTES:
-            joined[signature] = shape
-    return split | joined
+    joined = {
+        signature: shape
+        for signature, run_fits in grouped(by_components=False).items()
+        if counts_fit(shape := _batch_shape(run_fits, requested))
+    }
+    return {signature: padded(shape) for signature, shape in (split | joined).items()}
 
 
 def _choose_em_iterations(
