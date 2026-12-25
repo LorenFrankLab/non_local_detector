@@ -923,8 +923,9 @@ class TestBatchedPoissonRegression:
 
         own, own_messages = fit(spikes)
         padded, messages = fit(np.concatenate([spikes, np.zeros((5, spikes.shape[1]))]))
+        # The solver rounds coefficients to float32, in 64-bit mode too.
         np.testing.assert_array_equal(
-            padded[n_cells:], floor[n_cells:].astype(padded.dtype)
+            padded[n_cells:], floor[n_cells:].astype(np.float32)
         )
         padded = padded[:n_cells]
         # Summing more cells in one call can round differently on some CPUs.
