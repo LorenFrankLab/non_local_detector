@@ -1537,15 +1537,16 @@ def test_cell_count_matrix_joins_device_counts_on_the_device():
     np.testing.assert_array_equal(np.asarray(device), expected)
 
 
-def test_host_cell_count_matrix_is_built_once():
-    """The matrix is large with many position cells, so no unpadded copy of it
-    is made on the way."""
+@pytest.mark.parametrize("n_padded_maps", [100, 400])
+def test_host_cell_count_matrix_is_built_once(n_padded_maps):
+    """The matrix is large with many position cells, so neither its maps nor
+    its padding are allocated a second time on the way."""
     import types
 
     n_cells, n_components = 10_000, 25
     run = types.SimpleNamespace(
         _templates=[types.SimpleNamespace(n_components=n_components)] * 4,
-        n_padded_maps=4 * n_components,
+        n_padded_maps=n_padded_maps,
     )
     statistics = [
         types.SimpleNamespace(cell_counts=np.ones((n_cells, n_components)))
@@ -1554,7 +1555,8 @@ def test_host_cell_count_matrix_is_built_once():
     matrix, peak = traced_peak(
         lambda: clusterless_probe_mixture._EMRun._cell_count_matrix(run, statistics)
     )
-    assert peak < 1.5 * matrix.nbytes
+    assert matrix.shape == (n_padded_maps, n_cells)
+    assert peak < 1.1 * matrix.nbytes
 
 
 def _initial_probe_mixture(
@@ -5168,14 +5170,19 @@ def test_runs_of_different_component_totals_share_the_compiled_fit(
     }
 
 
-@pytest.mark.parametrize("em_acceleration", [None, "squarem"])
+@pytest.mark.parametrize(
+    ("em_acceleration", "em_validation_blocks"),
+    [(None, 2), ("squarem", 2), (None, 0)],
+    ids=["plain", "squarem", "no validation"],
+)
 def test_refit_with_fewer_rate_maps_compiles_nothing(
-    em_acceleration, monkeypatch, em_runs
+    em_acceleration, em_validation_blocks, monkeypatch, em_runs
 ):
     """On an accelerator (forced on the CPU), a refit whose EM runs fit 12 and
     13 rate maps compiles no program after a fit whose runs have 13 and 14:
     every run's maps are padded to 14 in every call that takes them, those
-    at SQUAREM's extrapolated parameters included."""
+    at SQUAREM's extrapolated parameters included. Without validation runs,
+    the first fit's one run has 14 maps, so no padding, and the refit's 13."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
     from non_local_detector.likelihoods import sorted_spikes_glm
 
@@ -5190,7 +5197,7 @@ def test_refit_with_fewer_rate_maps_compiles_nothing(
             model = _fit_separated_clusters(
                 n_clusters,
                 n_mark_components=12,
-                em_validation_blocks=2,
+                em_validation_blocks=em_validation_blocks,
                 n_em_iterations=3,
                 em_acceleration=em_acceleration,
             )
@@ -5199,9 +5206,10 @@ def test_refit_with_fewer_rate_maps_compiles_nothing(
         programs = [name for name in compiled if name != "jit(stage)"]
         return model, {len(run.coefficients) for run in em_runs}, programs
 
-    assert fit((9, 3, 2))[1] == {13, 14}
+    # The case: other totals than the first fit's.
+    assert fit((9, 3, 2))[1] == ({13, 14} if em_validation_blocks else {14})
     model, n_maps, compiled = fit((9, 2, 2))
-    assert n_maps == {12, 13}  # the case: other totals than the first fit's
+    assert n_maps == ({12, 13} if em_validation_blocks else {13})
     if em_acceleration == "squarem":  # a steplength of 1 extrapolates nothing
         assert any(
             steplength > 1.0

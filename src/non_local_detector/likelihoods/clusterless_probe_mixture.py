@@ -5189,16 +5189,14 @@ class _EMRun:
             columns[: sum(n_components)] = np.flatnonzero(is_map)
             with _float64_context():
                 return cast(jax.Array, _device_count_matrix(tuple(counts), columns))
-        n_padding = self.n_padded_maps - sum(n_components)
-        return np.concatenate(
-            [
-                *(
-                    np.asarray(c[:, :n], dtype=np.float64).T
-                    for c, n in zip(counts, n_components, strict=True)
-                ),
-                np.zeros((n_padding, counts[0].shape[0])),
-            ]
-        )
+        # Fortran order, that of the electrodes' (n_cells, n_components) counts
+        # transposed, so each electrode's fill copies contiguous memory.
+        matrix = np.zeros((self.n_padded_maps, counts[0].shape[0]), order="F")
+        start = 0
+        for c, n in zip(counts, n_components, strict=True):
+            matrix[start : start + n] = c[:, :n].T
+            start += n
+        return matrix
 
     def component_mass(self, fit_idx: int) -> np.ndarray:
         """float64 share-weighted responsibility mass of a fitted electrode's components.
@@ -5249,12 +5247,13 @@ class _EMRun:
         """Set the rates at the position cells from ``coefficients``.
 
         The padding maps' are 0, not the rate floor, which would count in the
-        expected count. Runs without padding, as on the CPU, skip that step.
+        expected count. An accelerator run without padding takes that step too,
+        so that a refit with fewer maps finds it compiled; the CPU never pads.
         """
         rates = self._rates(self.prepared.emission_design_matrix)
-        n_maps = len(self.coefficients)
-        if self.n_padded_maps > n_maps:
-            rates = jnp.where(np.arange(self.n_padded_maps) < n_maps, rates, 0)
+        if _default_device_is_accelerator():
+            is_map = np.arange(self.n_padded_maps) < len(self.coefficients)
+            rates = jnp.where(is_map, rates, 0)
         self.cell_rates = rates
 
     def _rates(self, design: jax.Array) -> jax.Array:
