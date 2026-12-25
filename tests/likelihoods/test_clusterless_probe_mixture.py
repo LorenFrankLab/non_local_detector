@@ -55,6 +55,7 @@ from tests.conftest import (
     assert_finite_allclose,
     assert_within,
     scaled,
+    traced_peak,
 )
 from tests.likelihoods.conftest import (
     REGROUPED_FLOAT32,
@@ -1539,7 +1540,6 @@ def test_cell_count_matrix_joins_device_counts_on_the_device():
 def test_host_cell_count_matrix_is_built_once():
     """The matrix is large with many position cells, so no unpadded copy of it
     is made on the way."""
-    import tracemalloc
     import types
 
     n_cells, n_components = 10_000, 25
@@ -1551,12 +1551,9 @@ def test_host_cell_count_matrix_is_built_once():
         types.SimpleNamespace(cell_counts=np.ones((n_cells, n_components)))
         for _ in range(4)
     ]
-    tracemalloc.start()
-    try:
-        matrix = clusterless_probe_mixture._EMRun._cell_count_matrix(run, statistics)
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+    matrix, peak = traced_peak(
+        lambda: clusterless_probe_mixture._EMRun._cell_count_matrix(run, statistics)
+    )
     assert peak < 1.5 * matrix.nbytes
 
 
