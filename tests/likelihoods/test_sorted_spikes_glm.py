@@ -764,7 +764,6 @@ class TestBatchedPoissonRegression:
         monkeypatch.setattr(
             sorted_spikes_glm, "_GLM_BLOCK_BYTES", 37 * 4 * n_cells * n_basis
         )
-        sorted_spikes_glm._poisson_regression_sums.clear_cache()
         blocked = np.asarray(
             fit_poisson_regressions(design_matrix, spikes, weights, l2_penalty)
         )
@@ -1070,14 +1069,13 @@ class TestBatchedPoissonRegression:
             for m in own_messages
         ]
 
-    def test_newton_directions_solve_what_is_not_positive_definite_by_least_squares(
-        self,
-    ):
+    def test_newton_directions_leave_out_combinations_without_curvature(self):
         """Positive definite systems, badly scaled ones too, are solved
         exactly. A singular system has no direction unless least squares are
         asked for, whatever rounding makes of its last pivot: then it gets
-        the solution of least norm and is reported. An indefinite system that
-        is not singular gets its exact solution then, unreported.
+        the solution without the undetermined combination and is reported. A
+        curvature of -1e-7, which only rounding can give, is no curvature: its
+        inverse would be a step of ascent.
         """
         rng = np.random.default_rng(11)
         n_coefficients = 5
@@ -1091,14 +1089,12 @@ class TestBatchedPoissonRegression:
         singular[1] = definite[0]
         singular[:, 4] = singular[:, 3]
         singular[:, :, 4] = singular[:, :, 3]
-        indefinite = np.diag([2.0, 1.0, -3.0, 1.0, 1.0])[None]
-        hessian = np.concatenate([definite, singular, indefinite])
+        rounded = np.diag([2.0, 1.0, -1e-7, 1.0, 1.0])[None]
+        hessian = np.concatenate([definite, singular, rounded])
         size = np.sqrt(np.abs(np.diagonal(hessian, axis1=1, axis2=2)))
         solution = rng.normal(size=size.shape) / size
         gradient = np.einsum("nij,nj->ni", hessian, solution)
         is_definite = np.arange(len(hessian)) < len(definite)
-        is_singular = ~is_definite
-        is_singular[-1] = False
 
         def solve(*, least_squares):
             with sorted_spikes_glm._float64_context():
@@ -1111,9 +1107,9 @@ class TestBatchedPoissonRegression:
 
         # The solution itself, but where it is one of many.
         expected = -solution
-        expected[is_singular] = [
-            -np.linalg.lstsq(h, g, rcond=None)[0]
-            for h, g in zip(hessian[is_singular], gradient[is_singular], strict=True)
+        expected[~is_definite] = [
+            -np.linalg.lstsq(h, g, rcond=1e-6)[0]
+            for h, g in zip(hessian[~is_definite], gradient[~is_definite], strict=True)
         ]
         direction, reported = solve(least_squares=False)
         assert_finite_allclose(
@@ -1123,14 +1119,16 @@ class TestBatchedPoissonRegression:
         assert not np.any(reported)
         direction, reported = solve(least_squares=True)
         assert_finite_allclose(direction, expected, FLOAT64_RELATIVE)
-        np.testing.assert_array_equal(reported, is_singular)
+        np.testing.assert_array_equal(reported, ~is_definite)
+        assert np.all(np.sum(direction * gradient, axis=1) < 0.0)  # descent
 
-    def test_one_singular_cell_does_not_change_the_others(self):
+    def test_one_singular_cell_does_not_change_the_others(self, monkeypatch):
         """One cell's Newton system is singular: it starts above the rate
         floor on the last sixth of the track only, where the intercept and
         that segment's indicator are one column and the other segments have
         no curvature, and there is no penalty. It is solved by least squares
-        and named in the warning; the other cells' fits are those without it.
+        and named in the warning; the other cells keep their fit from the
+        first solve, which is that without it.
         """
         rng = np.random.default_rng(4)
         n_segments, n_time = 6, 600
@@ -1160,7 +1158,23 @@ class TestBatchedPoissonRegression:
                 )
             return np.asarray(coefficients), [str(w.message) for w in record]
 
+        solve = sorted_spikes_glm._newton_solve
+        solves = []
+
+        def recorded(*args, **kwargs):
+            solves.append((kwargs["cells"], solve(*args, **kwargs)))
+            return solves[-1][1]
+
+        monkeypatch.setattr(sorted_spikes_glm, "_newton_solve", recorded)
         together, messages = fit(np.arange(len(true)))
+        assert [cells.tolist() for cells, _ in solves] == [
+            [True] * 5,
+            (~others).tolist(),
+        ]
+        np.testing.assert_array_equal(
+            together[others],
+            np.asarray(solves[0][1].coefficients)[others].astype(together.dtype),
+        )
         assert len(messages) == 1
         assert (
             f"singular Newton system for 1 of 5 cells (indices [{bad}])"
@@ -1185,25 +1199,84 @@ class TestBatchedPoissonRegression:
         ]
         np.testing.assert_allclose(*objectives, rtol=0, atol=NEWTON_STOP_OBJECTIVE_ATOL)
 
-    def test_duplicated_basis_function_is_solved_by_least_squares(self, problem):
-        """Without a penalty, a basis function given twice makes every Hessian
-        singular, but in rounding only: its last pivot is as often above zero
-        as below. The fit still shares the weight between the two, reaches the
-        optimum of the basis without the copy, and warns.
+    def test_intercept_shared_by_two_columns_reaches_the_segments_rates(self):
+        """Two segments' columns that sum to the intercept, without a penalty.
+        Rounding leaves the singular system's last pivot at 6e-16, above that
+        of its float64 solve; its direction is then 2e7 long, and the fit
+        would stay at the mean rate."""
+        design_matrix = np.array([[1.0, 0.0, 1.0], [1.0, 1.0, 0.0], [1.0, 1.0, 0.0]])
+        spikes = np.array([[0.2, 0.1, 15.7]])
+        weights = np.array([1.0, 1.0, 6.0])
+        with pytest.warns(NumericalWarning, match="singular") as record:
+            coefficients = np.asarray(
+                fit_poisson_regressions(design_matrix, spikes, weights, 0.0)
+            )
+        assert len(record) == 1
+        np.testing.assert_allclose(
+            (coefficients @ design_matrix.T)[0],
+            np.log([0.2, 15.8 / 7.0, 15.8 / 7.0]),
+            rtol=0,
+            atol=FLOAT64_OPTIMUM_LOG_RATE_ATOL,
+        )
+
+    def test_nearly_dependent_basis_functions_reach_the_optimum(self, problem):
+        """A basis function that differs by 1e-4 from another has curvature of
+        its own, but less than the float32 rounding of the Hessian's sums, and
+        a penalty of 1e-7 determines the fit. It reaches the optimum, without
+        a warning: a float64 Newton step from there predicts no lower
+        objective."""
+        design_matrix, spikes, weights = problem
+        rng = np.random.default_rng(2)
+        nearly = design_matrix[:, 4] + 1e-4 * rng.normal(size=len(design_matrix))
+        design_matrix = np.column_stack([design_matrix, nearly])
+        l2_penalty = 1e-7
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            fitted = np.asarray(
+                fit_poisson_regressions(design_matrix, spikes, weights, l2_penalty)
+            )
+        design, counts, exposure = (
+            np.asarray(value, dtype=np.float32).astype(np.float64)
+            for value in (design_matrix, spikes, weights)
+        )
+        penalty = np.diag([0.0] + [l2_penalty] * (design.shape[1] - 1))
+        for cell in np.flatnonzero(counts.sum(axis=1)):
+            beta = fitted[cell].astype(np.float64)
+            expected = exposure * np.exp(design @ beta)
+            gradient = design.T @ (expected - counts[cell]) + 2 * penalty @ beta
+            hessian = (design.T * expected) @ design + 2 * penalty
+            decrease = 0.5 * gradient @ np.linalg.solve(hessian, gradient)
+            assert decrease / exposure.sum() < LEAST_SQUARES_OBJECTIVE_ATOL
+
+    @pytest.mark.parametrize("copy", [True, False], ids=["copy", "combination"])
+    def test_dependent_basis_functions_are_solved_by_least_squares(self, problem, copy):
+        """Without a penalty, a basis function given twice, or one that is a
+        combination of two others, makes every Hessian singular, but in
+        rounding only: of its float32 sums, whose last eigenvalue is then as
+        often below zero as above, or of its last pivot. The fit still reaches
+        the optimum of the basis without it, sharing a copy's weight, and
+        warns.
         """
         design_matrix, spikes, weights = problem
         reference = np.asarray(
             fit_poisson_regressions(design_matrix, spikes, weights, 0.0)
         )
-        duplicated = np.column_stack([design_matrix, design_matrix[:, 4]])
+        dependent = design_matrix[:, 4]
+        if not copy:
+            dependent = 0.3 * design_matrix[:, 2] + 0.7 * dependent
+        duplicated = np.column_stack([design_matrix, dependent])
         with pytest.warns(NumericalWarning, match="singular") as record:
             coefficients = np.asarray(
                 fit_poisson_regressions(duplicated, spikes, weights, 0.0)
             )
         assert "5 of 6 cells (indices [1, 2, 3, 4, 5])" in str(record[0].message)
-        np.testing.assert_allclose(
-            coefficients[:, 4], coefficients[:, -1], rtol=0, atol=DUPLICATE_SHARE_ATOL
-        )
+        if copy:
+            np.testing.assert_allclose(
+                coefficients[:, 4],
+                coefficients[:, -1],
+                rtol=0,
+                atol=DUPLICATE_SHARE_ATOL,
+            )
         np.testing.assert_allclose(
             _poisson_objective64(duplicated, spikes, weights, coefficients, 0.0),
             _poisson_objective64(design_matrix, spikes, weights, reference, 0.0),
