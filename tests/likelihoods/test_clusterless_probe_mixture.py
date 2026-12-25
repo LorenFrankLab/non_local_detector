@@ -3130,7 +3130,9 @@ def _statistics_batch(
     return spikes, count_layout, parameters, log_rates, layout
 
 
-def _batch_statistics(spikes, count_layout, parameters, log_rates, mixtures):
+def _batch_statistics(
+    spikes, count_layout, parameters, log_rates, mixtures, *, full_rank=False
+):
     """``_batch_e_step_statistics`` of a ``_statistics_batch``, on the host."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_e_step_statistics,
@@ -3145,7 +3147,7 @@ def _batch_statistics(spikes, count_layout, parameters, log_rates, mixtures):
                 log_rates,
                 count_layout,
                 all_full_support=all(m.all_full_support for m in mixtures),
-                full_rank=False,
+                full_rank=full_rank,
             )
         )
 
@@ -3570,6 +3572,94 @@ def test_batched_e_step_padding_electrodes_and_blocks_change_nothing(
     # Padding electrodes get nothing.
     for got in padded[3:]:
         np.testing.assert_array_equal(got[3:], 0.0)
+
+
+def _full_rank_mixture(rng, n_channels, n_components, noise_variance):
+    """Components of full rank on every channel, their supports in any order."""
+    return ProbeMarkMixture(
+        weights=np.full(n_components, 1.0 / n_components),
+        means=rng.normal(0.0, 40.0, (n_components, n_channels)),
+        basis=np.linalg.qr(rng.normal(size=(n_components, n_channels, n_channels)))[0],
+        basis_variances=10.0 ** rng.uniform(0.0, 3.0, (n_components, n_channels)),
+        support_indices=np.stack(
+            [rng.permutation(n_channels) for _ in range(n_components)]
+        ).astype(np.int32),
+        support_mask=np.ones((n_components, n_channels), dtype=bool),
+        noise_variance=noise_variance,
+        background_mean=np.zeros(n_channels),
+        noise_whitener=np.eye(n_channels),
+        log_det_whitener=0.0,
+        contact_positions=None,
+        component_peak_channels=np.zeros(n_components, dtype=np.int32),
+    )
+
+
+def test_channel_pair_densities_are_the_gaussian_densities():
+    """``_pair_density`` gives each component's log density from a mark's
+    deviations from a pivot and their channel-pair products: SciPy's, for
+    supports in any channel order, a noise variance that differs by channel,
+    an electrode with padding channels and components, and a pivot far from
+    the means."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    rng = np.random.default_rng(2)
+    sizes = [(5, 4), (3, 2)]  # channels and components of each electrode
+    mixtures = [
+        _full_rank_mixture(rng, n_ch, n_comp, rng.uniform(0.5, 2.0, n_ch))
+        for n_ch, n_comp in sizes
+    ]
+    pivot = rng.normal(0.0, 100.0, (2, 5))
+    pivot[1, 3:] = 0.0  # padding channels
+    row, column = np.triu_indices(5)
+    with _float64_context():
+        weights, constant = jax.device_get(
+            cpm._pair_density(
+                cpm._batch_parameters(mixtures, 4, 5), jnp.asarray(pivot), row, column
+            )
+        )
+    for e, (mixture, (n_ch, n_comp)) in enumerate(zip(mixtures, sizes, strict=True)):
+        marks = np.zeros((50, 5))
+        marks[:, :n_ch] = rng.normal(0.0, 60.0, (50, n_ch))
+        centered = marks - pivot[e]
+        products = np.concatenate(
+            [centered, centered[:, row] * centered[:, column]], axis=1
+        )
+        log_density = products @ weights[e] + constant[e]
+        for k in range(n_comp):
+            order = mixture.support_indices[k]
+            root = np.sqrt(mixture.noise_variance[order])[:, None] * mixture.basis[k]
+            expected = multivariate_normal(
+                mixture.means[k], (root * mixture.basis_variances[k]) @ root.T
+            ).logpdf(marks[:, order])
+            np.testing.assert_allclose(
+                log_density[:, k], expected, **MIXTURE_MATCH_TOLERANCE
+            )
+
+
+def test_full_rank_components_scored_by_channel_pairs_give_the_same_e_step():
+    """The batched E-step scores full-rank components on every channel by the
+    channel-pair products it takes for their scatter. Its log likelihoods and
+    sums are those of the Woodbury densities, to float32 rounding of the
+    densities."""
+    rng = np.random.default_rng(9)
+    n_cells, sizes = 7, [(4, 5), (3, 4)]
+    electrodes, mixtures = [], []
+    for n_ch, n_comp in sizes:
+        mixture = _full_rank_mixture(rng, n_ch, n_comp, np.ones(n_ch))
+        centers = np.empty((n_comp, n_ch))
+        np.put_along_axis(centers, mixture.support_indices, mixture.means, axis=1)
+        values, _ = _scatter_inputs(rng, 600, centers, 10.0, n_comp, n_cells)
+        electrodes.append((*values[:5], rng.normal(-25.0, 2.0, 600)))
+        mixtures.append(mixture)
+    batch = _statistics_batch(electrodes, mixtures, n_components=6, n_cells=n_cells)[:4]
+    pairs, woodbury = (
+        _batch_statistics(*batch, mixtures, full_rank=full_rank)
+        for full_rank in (True, False)
+    )
+    assert pairs[1] == woodbury[1] == 0
+    for got, expected in zip(pairs, woodbury, strict=True):
+        assert_finite_allclose(got, expected, SHARED_E_STEP_RESPONSIBILITY_TOLERANCE)
 
 
 def test_validation_blocks_scored_together_give_each_blocks_log_likelihood(chunks):

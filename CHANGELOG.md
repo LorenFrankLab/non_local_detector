@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Probe mixture: faster EM on an accelerator
 
 - **Changed:** the inner-validation E-step scores up to 16 blocks of 4,096 spikes at once on an accelerator, as the training E-step does, instead of one at a time. Like it, it now scores a whole batch of electrodes by one density form, so only that form is compiled. An electrode with a single training spike starts in the same form as the others, which spares its batch a second compile.
+- **Changed:** on an accelerator, components of full covariance that span all of an electrode's channels are scored in the training E-step from the channel-pair products that the covariance update takes anyway, in float64, instead of by a float32 projection on every basis column. In simulated electrodes of 4 to 32 channels the log densities' largest error fell from 3e-5-7e-4 to 4e-6-3e-5.
 
 ### Clusterless decoding: the background mark density is computed in blocks
 

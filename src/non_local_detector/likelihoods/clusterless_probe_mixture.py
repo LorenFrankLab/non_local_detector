@@ -1922,6 +1922,7 @@ def _e_step_block(
     *,
     all_full_support: bool,
     full_rank: _FullRankProjection | None = None,
+    log_density: jax.Array | None = None,
     tail_df: float | None = None,
     is_channel: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -1935,11 +1936,14 @@ def _e_step_block(
     counts as no signal. Returns the number of positive-share spikes whose
     total intensity is still not finite, for the caller to refuse.
     With ``full_rank`` (components without heavy tails whose orthonormal
-    bases span their supports) the densities are ``_full_rank_log_density``'s.
+    bases span their supports) the densities are ``_full_rank_log_density``'s;
+    ``log_density``, the same quantity for a caller that has it, replaces both.
     ``is_channel`` is ``_woodbury_log_density``'s.
     """
     dtype = features.dtype
-    if full_rank is not None:
+    if log_density is not None:
+        log_dens = log_density
+    elif full_rank is not None:
         log_dens = _full_rank_log_density(features, full_rank)
     else:
         log_dens = _woodbury_log_density(
@@ -2457,10 +2461,12 @@ def _score_block(
     all_full_support: bool,
     full_rank: bool,
     tail_df: float | None,
+    log_density: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """``_e_step_block`` on block ``index`` of a batch, scored by ``electrode``'s mixture.
 
-    With ``full_rank``, by the full-rank densities (``terms.projections``).
+    With ``full_rank``, by the full-rank densities (``terms.projections``);
+    with ``log_density``, by those (``_e_step_block``).
     """
     p = jax.tree.map(lambda values: values[electrode], terms.parameters)
     log_rates = terms.log_rates[electrode]
@@ -2488,6 +2494,7 @@ def _score_block(
         spikes.log_background[index],
         all_full_support=all_full_support,
         full_rank=projection,
+        log_density=log_density,
         tail_df=tail_df,
         is_channel=p.is_channel,
     )
@@ -2846,6 +2853,87 @@ def _weighted_full_support_moments(
     covariances[:, upper_col, upper_row] = upper
     means = np.where(has_mass[:, None], pivot[None, :] + shift, 0.0)
     return means, covariances
+
+
+class _PairDensity(NamedTuple):
+    """Component log densities as linear functions of a mark's channel-pair products.
+
+    For components of full rank on every channel: with ``x`` a mark less its
+    electrode's pivot, the log density is ``constant + x . linear + sum over
+    channel pairs c <= d of x_c x_d quadratic_cd``.
+    """
+
+    # (n_electrodes, n_channels + n_pairs, n_components): linear, then quadratic
+    weights: jax.Array
+    constant: jax.Array  # (n_electrodes, n_components)
+
+
+def _pair_density(
+    parameters: _BatchParameters, pivot: jax.Array, row: np.ndarray, column: np.ndarray
+) -> _PairDensity:
+    """``_PairDensity`` of a batch's components, whose bases are orthonormal.
+
+    In float64: the terms cancel down to the squared distance from each
+    component's mean, which leaves float64 epsilon times the squared distance
+    of the pivot, in the component's standard deviations.
+
+    Parameters
+    ----------
+    parameters : _BatchParameters
+        float64 mixtures whose components span every channel.
+    pivot : jax.Array, shape (n_electrodes, n_channels)
+        float64 centring point of each electrode's marks.
+    row, column : np.ndarray, shape (n_pairs,)
+        The channel pairs, ``row <= column``.
+
+    Returns
+    -------
+    density : _PairDensity
+        Without ``log_det_whitener``.
+    """
+    highest = jax.lax.Precision.HIGHEST
+    n_electrodes, n_components, n_channels, rank = parameters.basis.shape
+    slots = (
+        jnp.arange(n_electrodes)[:, None, None],
+        jnp.arange(n_components)[:, None],
+        parameters.support_indices,
+    )
+    mask = parameters.support_mask
+    dtype = parameters.basis.dtype
+    # In channel order; the slots of a full support are a permutation.
+    means = (
+        jnp.zeros((n_electrodes, n_components, n_channels), dtype)
+        .at[slots]
+        .set(jnp.where(mask, parameters.means, 0.0))
+    )
+    basis = (
+        jnp.zeros((n_electrodes, n_components, n_channels, rank), dtype)
+        .at[slots]
+        .set(jnp.where(mask[..., None], parameters.basis, 0.0))
+    )
+    root = basis / jnp.sqrt(
+        parameters.noise_variance[:, None, :, None]
+        * parameters.basis_variances[:, :, None, :]
+    )
+    inverse_covariance = jnp.einsum("ekcr,ekdr->ekcd", root, root, precision=highest)
+    offset = means - pivot[:, None, :]
+    linear = jnp.einsum("ekcd,ekd->ekc", inverse_covariance, offset, precision=highest)
+    # Each pair off the diagonal stands for two entries.
+    quadratic = (
+        -np.where(row == column, 0.5, 1.0) * inverse_covariance[..., row, column]
+    )
+    log_norm = jax.vmap(
+        lambda channels: _channel_log_norm(n_channels, channels, dtype)
+    )(parameters.is_channel) - 0.5 * jnp.sum(jnp.log(parameters.noise_variance), axis=1)
+    return _PairDensity(
+        weights=jnp.swapaxes(jnp.concatenate([linear, quadratic], axis=2), 1, 2),
+        constant=log_norm[:, None]
+        - 0.5
+        * (
+            jnp.sum(jnp.log(parameters.basis_variances), axis=2)
+            + jnp.sum(linear * offset, axis=2)
+        ),
+    )
 
 
 def _one_pass_scatter_fits(n_channels: int, n_components: int) -> bool:
@@ -4001,10 +4089,11 @@ def _batch_e_step_statistics(
     once, about the electrode's median mark (``_SpikeBatch.pivot``), where
     ``_one_pass_scatter_fits``'s conservative threshold holds (it takes the
     pairs only well inside where they need no more memory than the
-    products on each component's support); the others take the products on
-    their supports about their current means, which the new means differ
-    from by EM's last step, with each block's spikes split into parts
-    whose products are summed after (``_SCATTER_SPLITS``).
+    products on each component's support), and full-rank components are
+    scored by those products too (``_pair_density``); the others take the
+    products on their supports about their current means, which the new
+    means differ from by EM's last step, with each block's spikes split into
+    parts whose products are summed after (``_SCATTER_SPLITS``).
 
     Parameters
     ----------
@@ -4022,9 +4111,9 @@ def _batch_e_step_statistics(
         Whether every component spans every channel.
     full_rank : bool
         Whether every block is scored by the full-rank densities
-        (``_full_rank_log_density``), which need every electrode's bases to
-        span its supports orthonormally; by the Woodbury densities
-        otherwise.
+        (``_full_rank_log_density``, or ``_pair_density`` with the channel
+        pairs), which need every electrode's bases to span its supports
+        orthonormally; by the Woodbury densities otherwise.
 
     Returns
     -------
@@ -4046,13 +4135,6 @@ def _batch_e_step_statistics(
     dtype = jnp.float64
     highest = jax.lax.Precision.HIGHEST
     tiny = jnp.asarray(1e-300, dtype)
-    terms = _scoring_terms(
-        spikes,
-        parameters,
-        log_rates,
-        all_full_support=all_full_support,
-        full_rank=full_rank,
-    )
     n_electrodes, n_cells, n_components = log_rates.shape
     n_blocks, block, n_channels = spikes.marks.shape
     support = parameters.support_indices
@@ -4071,33 +4153,56 @@ def _batch_e_step_statistics(
     row, column = np.triu_indices(n_channels)
     pair = np.zeros((n_channels, n_channels), dtype=np.int32)
     pair[row, column] = pair[column, row] = np.arange(len(row))
+    # The densities of full-rank components are one more product with the
+    # channel pairs, instead of a projection on every basis column.
+    density = (
+        _pair_density(parameters, centre, row, column)
+        if one_pass and full_rank
+        else None
+    )
+    project = full_rank and density is None
+    terms = _scoring_terms(
+        spikes,
+        parameters,
+        log_rates,
+        all_full_support=all_full_support,
+        full_rank=project,
+    )
 
     def compute(index: jax.Array) -> tuple[Any, Any]:
         electrode = spikes.block_electrode[index]
+        marks = spikes.marks[index]
+        if one_pass:
+            # The deviations from the pivot and their channel-pair products.
+            centered = marks - centre[electrode][None, :]
+            products = jnp.concatenate(
+                [centered, centered[:, row] * centered[:, column]], axis=1
+            )
         resp_left, resp_right, log_likelihood, n_unscorable = _score_block(
             spikes,
             terms,
             index,
             electrode,
             all_full_support=all_full_support,
-            full_rank=full_rank,
+            full_rank=project,
             tail_df=None,
+            log_density=(
+                None
+                if density is None
+                else (
+                    density.constant[electrode]
+                    + jnp.matmul(
+                        products, density.weights[electrode], precision=highest
+                    )
+                ).astype(jnp.float32)
+            ),
         )
         gamma = layout.share_left[index][:, None] * resp_left.astype(dtype) + (
             layout.share_right[index][:, None] * resp_right.astype(dtype)
         )
-        marks = spikes.marks[index]
         if one_pass:
-            # The weighted deviations from the pivot and their channel-pair
-            # products; the mark sums follow from the deviations' sums.
-            centered = marks - centre[electrode][None, :]
-            scatter: Any = jnp.matmul(
-                gamma.T,
-                jnp.concatenate(
-                    [centered, centered[:, row] * centered[:, column]], axis=1
-                ),
-                precision=highest,
-            )
+            # The mark sums follow from the deviations' sums.
+            scatter: Any = jnp.matmul(gamma.T, products, precision=highest)
         else:
             on_support = mask[electrode][None]
             dev = (marks[:, support[electrode]] - centre[electrode][None]) * on_support
