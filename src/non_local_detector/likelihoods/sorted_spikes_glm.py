@@ -1572,16 +1572,14 @@ def _newton_direction(
         def solve(vector: jax.Array) -> jax.Array:
             return jax.scipy.linalg.cho_solve((factor, True), vector)
 
-        # Two steps of inverse iteration from an arbitrary vector: its norm ends
-        # near one over the smallest curvature, relative to the data's.
+        # Inverse iteration from an arbitrary vector: the second step lengthens it
+        # by about one over the smallest curvature, relative to the data's.
         scale = jnp.sqrt(data_diagonal)
-        vector = jnp.asarray(np.random.default_rng(0).normal(size=gradient.shape))
-        tiny = np.finfo(np.float64).tiny
-        for _ in range(2):
-            unit = vector / jnp.maximum(jnp.linalg.norm(vector), tiny)
-            vector = scale * solve(scale * unit)
+        start = jnp.asarray(np.random.default_rng(0).normal(size=gradient.shape))
+        once = scale * solve(scale * start)
+        twice = scale * solve(scale * once)
         # False also where the factorization failed: its factor is NaN.
-        resolved = jnp.linalg.norm(vector) < 1.0 / _GLM_MIN_CURVATURE
+        resolved = jnp.linalg.norm(_GLM_MIN_CURVATURE * twice) <= jnp.linalg.norm(once)
         return jnp.where(resolved, -solve(gradient), jnp.nan), ~resolved
     diagonal = jnp.diagonal(hessian)
     # With a unit diagonal, a coefficient with little exposure is not taken for
@@ -1842,9 +1840,7 @@ class _NewtonState(NamedTuple):
     loss: jax.Array  # per unit of exposure, as the gradient
     gradient: jax.Array
     active: jax.Array  # may take another step
-    # Without least_squares: stopped at a system that may be singular. With it: a
-    # step left out combinations of coefficients.
-    singular: jax.Array
+    singular: jax.Array  # had such a system, as ``_newton_direction`` reports it
     n_steps: jax.Array  # shape ()
 
 
@@ -1916,20 +1912,15 @@ def _newton_solve(
     solve_chunk : int
         Newton systems solved together.
     least_squares : bool
-        As in ``_newton_direction``. Without it a cell whose system may be
-        singular stops there. With it the inputs should be
-        float64: rounding of float32 sums hides which combinations have no
-        curvature, and becomes a long step along those that have little.
+        As in ``_newton_direction``: False stops a cell at a system that may be
+        singular; True needs float64 inputs, as rounding of float32 sums hides
+        which combinations of coefficients have no curvature.
 
     Returns
     -------
     state : _NewtonState
         Its loss and gradient are per unit of total exposure.
     """
-    # Evaluate the start, or the cold start where that is better. Then, while a
-    # cell is active: solve for its direction, halve the step until the loss
-    # falls enough, and evaluate. A cell stops at the gradient tolerance, where no
-    # step helps, or at a system that was not solved.
     n_cells = initial_coefficients.shape[0]
     weight_sum = jnp.maximum(total_exposure, EPS)  # what loss and gradient are per
     dtype = design_matrix.dtype  # of the sums over rows
@@ -2263,25 +2254,19 @@ def fit_poisson_regressions(
     (``_newton_solve``). The sums over rows run in float32, in row blocks; each
     cell's small Newton system is solved in float64, so basis functions with
     almost no weighted support are not moved by float32 rounding. Cells with a
-    system that may be singular, because a combination of coefficients has no
-    more curvature than the rounding of those sums (``_GLM_MIN_CURVATURE``), are
-    fitted again from the same start, with float64 sums and each Newton system
-    solved by least squares. Its steps leave out the combinations that neither
-    the data nor the penalty determine, which end near their starting values,
-    and the fit warns, naming the cells. The
-    optimizer works on the penalized objective divided by ``sum(weights)``, so
-    the gradient tolerances are per second of exposure. A cell stops once that
+    system that may be singular (``_GLM_MIN_CURVATURE``) are fitted again from
+    the same start, with float64 sums and least-squares steps. Those leave the
+    combinations of coefficients that neither the data nor the penalty determine
+    near their starting values, and the fit warns, naming the cells.
+
+    The optimizer works on the penalized objective divided by ``sum(weights)``,
+    so the gradient tolerances are per second of exposure. A cell stops once that
     gradient's inf-norm is below ``GLM_GRADIENT_TOL`` or no step halving lowers
-    its objective. Whether a step lowers the objective is judged on its change
-    summed row by row, with each row's log-rate change computed from the
-    step directly, so the float32 rounding scales with the change: near the
-    optimum a step's decrease is smaller than the rounding of the objective's
-    float32 sum itself, which could not tell it apart from an increase. The
-    coefficients are kept as float32 values, the precision of the sums, and
-    each step is judged after rounding to float32, so a cell also stops where
-    no float32 step lowers its objective: at a high rate even the float32
-    coefficients nearest the optimum can have a gradient above
-    ``GLM_GRADIENT_TOL``.
+    its objective. Near the optimum a step lowers the objective by less than its
+    float32 sum rounds, so the change is summed row by row instead
+    (``_poisson_data_change_sums``). The coefficients are kept as float32 values
+    and each step is judged after rounding to them: at a high rate even those
+    nearest the optimum can have a gradient above ``GLM_GRADIENT_TOL``.
 
     Parameters
     ----------
@@ -2404,16 +2389,18 @@ def _fit_poisson_regressions(
         penalty_matrix = np.diag(ridge)
 
     def solve(
-        design_matrix: np.ndarray,
         spikes: np.ndarray | jax.Array,
-        weights: np.ndarray,
         spike_sum: jax.Array,
         init: np.ndarray,
         *,
         least_squares: bool,
     ) -> _NewtonState:
+        """Fit cells by float32 sums and Cholesky, or float64 and least squares."""
+        dtype = np.float64 if least_squares else np.float32
         design, counts, exposure, block_rows = _row_blocks(
-            design_matrix, spikes, weights
+            design_matrix.astype(dtype, copy=False),
+            spikes.astype(dtype, copy=False),
+            weights.astype(dtype, copy=False),
         )
         cells_per_chunk, hessian_rows = _hessian_layout(len(init), design)
         state = _newton_solve(
@@ -2441,27 +2428,16 @@ def _fit_poisson_regressions(
         return cast(_NewtonState, jax.device_get(state))
 
     with _float64_context():
-        # First float32 sums and Cholesky factors. ``singular`` marks the cells
-        # that stopped because a system may be singular.
-        fit = solve(
-            design_matrix, spikes, weights, spike_sum, init, least_squares=False
-        )
+        fit = solve(spikes, spike_sum, init, least_squares=False)
         suspect = np.flatnonzero(fit.singular)
         if suspect.size:
-            # Those cells again from the start, in float64 and by least squares:
-            # few fits have one, and it costs more to compile and run. The other
-            # cells keep their fit. Repeats of the last cell bring their number
-            # to a power of two, so that few shapes compile. ``singular`` then
-            # says that a system was, which is what the fit warns of.
+            # The cells that stopped at a system that may be singular, again from
+            # the start; few fits have one. Repeats of the last cell bring their
+            # number to a power of two, so that few shapes compile.
             n_solved = padded_repair_count(suspect.size)
             chosen = np.pad(suspect, (0, n_solved - suspect.size), mode="edge")
             refit = solve(
-                design_matrix.astype(np.float64),
-                spikes[chosen].astype(np.float64),
-                weights.astype(np.float64),
-                spike_sum[chosen],
-                init[chosen],
-                least_squares=True,
+                spikes[chosen], spike_sum[chosen], init[chosen], least_squares=True
             )
             fit = jax.tree.map(np.array, fit)  # writable copies
             for whole, part in zip(fit, refit, strict=True):
@@ -2483,14 +2459,9 @@ def _fit_poisson_regressions(
         )
 
     # Judge convergence by the gradient inf-norm, and also warn when a fit
-    # diverged to a non-finite loss or gradient: ``NaN > tol`` is ``False``,
-    # so a gradient-only check would silently pass a broken fit.
-    loss, gradient_norm = np.asarray(fit.loss), np.max(np.abs(fit.gradient), axis=1)
-    unconverged = (
-        ~np.isfinite(gradient_norm)
-        | ~np.isfinite(loss)
-        | (gradient_norm > GLM_CONVERGENCE_GRAD_TOL)
-    )
+    # diverged to a non-finite loss or gradient (``NaN <= tol`` is ``False``).
+    gradient_norm = np.max(np.abs(fit.gradient), axis=1)
+    unconverged = ~(np.isfinite(fit.loss) & (gradient_norm <= GLM_CONVERGENCE_GRAD_TOL))
     if warn_on_nonconvergence and unconverged.any():
         worst = float(
             np.max(
