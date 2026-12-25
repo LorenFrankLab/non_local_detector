@@ -17,8 +17,11 @@ import dataclasses
 import gc
 import json
 import os
+import tracemalloc
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TypeVar
 
 import jax
 import numpy as np
@@ -31,6 +34,8 @@ from non_local_detector.continuous_state_transitions import (
     _UNIFORM_DENSITY_TOLERANCE,
 )
 from non_local_detector.environment import Environment, PlaceGrid
+
+_T = TypeVar("_T")
 
 # Persistent JAX compilation cache. Many tests clear JAX's caches or rebuild
 # identical functions, and the suite is mostly XLA compile time: on the six
@@ -493,6 +498,26 @@ def uniform_density_scaling(n_steps: int = 1) -> dict[str, float]:
 # ==============================================================================
 # SYNTHETIC RESULTS BUILDERS
 # ==============================================================================
+
+
+def traced_peak(function: Callable[[], _T]) -> tuple[_T, int]:
+    """``function()`` and the peak of the memory it allocates, in bytes.
+
+    Counts what ``tracemalloc`` sees (NumPy's arrays, not JAX's) above what is
+    traced before the call, and leaves tracing on where it was already, as with
+    ``python -X tracemalloc``.
+    """
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        before = tracemalloc.get_traced_memory()[0]
+        result = function()
+        return result, tracemalloc.get_traced_memory()[1] - before
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
 
 
 @contextmanager

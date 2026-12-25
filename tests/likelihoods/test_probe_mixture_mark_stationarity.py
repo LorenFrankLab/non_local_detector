@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import warnings
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -497,10 +498,52 @@ def test_training_seconds_by_block_leaves_untracked_gaps_out():
     np.testing.assert_allclose(seconds, [20.0, 10.0, 60.0], **FLOAT64_ROUNDING)
 
 
+def test_device_distances_share_a_kernel_and_bound_its_rows(monkeypatch):
+    """The device scores electrodes of any spike count in full blocks, so 40,
+    130 and 260 spikes compile one kernel. Blocks hold fewer rows where a
+    (rows, components, local width) array would exceed
+    ``_POSITION_FREE_ARRAY_BYTES``; padding rows leave the distances as they are."""
+    cpm = clusterless_probe_mixture
+    rng = np.random.default_rng(0)
+    mixture, n_padded_components = _unit_gaussian_mixture(), 6
+    d2 = rng.uniform(0.0, 10.0, 260)
+    marks = _marks_at_distances(rng, d2)
+    kernel = cpm._best_component_distance_block
+    rows = []
+
+    def spy(marks_block, *args, **kwargs):
+        rows.append(len(marks_block))
+        return kernel(marks_block, *args, **kwargs)
+
+    monkeypatch.setattr(cpm, "_best_component_distance_block", spy)
+    monkeypatch.setattr(cpm, "_POSITION_FREE_BLOCK", 512)
+    # One byte under the array of 256 rows.
+    monkeypatch.setattr(
+        cpm,
+        "_POSITION_FREE_ARRAY_BYTES",
+        8 * 256 * n_padded_components * mixture.local_width - 1,
+    )
+    kernel.clear_cache()
+    for n in (40, 130, 260):
+        np.testing.assert_allclose(
+            _best_component_distance_device(
+                mixture, marks[:n], n_padded_components=n_padded_components
+            ),
+            d2[:n],
+            **FLOAT64_RELATIVE,
+        )
+    assert rows == [128] * (1 + 2 + 3)
+    assert kernel._cache_size() == 1
+
+
 @pytest.mark.parametrize(
     "distance",
-    [_best_component_distance, _best_component_distance_device],
-    ids=["host", "device"],
+    [
+        _best_component_distance,
+        partial(_best_component_distance_device, n_padded_components=2),
+        partial(_best_component_distance_device, n_padded_components=7),
+    ],
+    ids=["host", "device", "device, padded components"],
 )
 @pytest.mark.parametrize(
     ("support_size", "rank", "with_whitener"),
@@ -600,10 +643,14 @@ def test_device_distance_flags_the_blocks_the_host_distance_flags(
     probabilities included. The device kernel runs on whatever JAX's default
     device is."""
     model, _ = planted_fit
+    device_distance = partial(
+        _best_component_distance_device,
+        n_padded_components=max(m.n_components for m in model["mark_mixtures"]),
+    )
     flagged = {}
     for on_accelerator, distance in (
         (False, _best_component_distance),
-        (True, _best_component_distance_device),
+        (True, device_distance),
     ):
         flagged[on_accelerator] = [
             transient_mark_blocks(
@@ -628,7 +675,7 @@ def test_device_distance_flags_the_blocks_the_host_distance_flags(
         strict=True,
     ):
         np.testing.assert_allclose(
-            _best_component_distance_device(mixture, marks),
+            device_distance(mixture, marks),
             _best_component_distance(mixture, marks),
             **FLOAT64_ROUNDING,
         )
@@ -643,9 +690,9 @@ def test_the_fit_checks_with_the_device_distance_on_an_accelerator(
     scored = []
     device_distance = clusterless_probe_mixture._best_component_distance_device
 
-    def recording_distance(mixture, marks):
+    def recording_distance(mixture, marks, **kwargs):
         scored.append(len(marks))
-        return device_distance(mixture, marks)
+        return device_distance(mixture, marks, **kwargs)
 
     monkeypatch.setattr(
         clusterless_probe_mixture, "_default_device_is_accelerator", lambda: True

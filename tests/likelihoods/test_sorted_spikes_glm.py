@@ -864,6 +864,96 @@ class TestBatchedPoissonRegression:
             np.abs(host_warm[2] - warm[2]).max() > RESET_INTERCEPT_SHIFT_MIN
         )  # the cell was reset
 
+    @pytest.mark.parametrize("on_device", [False, True], ids=["host", "device"])
+    @pytest.mark.parametrize("case", ["cold", "warm", "singular"])
+    def test_cells_without_spikes_stay_at_the_floor_and_change_no_other(
+        self, problem, monkeypatch, case, on_device
+    ):
+        """The probe mixture pads its rate maps with rows without spikes, so
+        that fits of different numbers of maps share compiled calls. Such rows
+        start and stay at the rate floor, and leave the other cells' fit, to
+        the rounding of the float32 sums, and the cells its warnings name: from
+        a cold start; after one step from a warm start that resets a cell
+        stuck at the floor and stops unconverged; and with singular Newton
+        systems, solved by least squares. With the counts and the solves on
+        the device (forced on the CPU) or on the host.
+        """
+        design_matrix, spikes, weights = problem
+        n_cells = len(spikes)
+        l2_penalty = 1e-3 * weights.sum()
+        if case == "singular":
+            l2_penalty = 0.0
+            design_matrix = np.column_stack(
+                [design_matrix, np.where(weights == 0.0, 1.0, 0.0)]
+            )
+        floor = np.zeros((n_cells + 5, design_matrix.shape[1]))
+        floor[:, 0] = np.log(EPS)
+        warm = max_steps = None
+        if case == "warm":
+            warm = floor.copy()
+            warm[:n_cells, 0] = 0.0
+            warm[2, 0] = np.log(EPS)  # the clipped gradient is zero there
+            max_steps = 1
+        monkeypatch.setattr(
+            sorted_spikes_glm, "_solves_on_device", lambda array: on_device
+        )
+
+        def fit(counts):
+            initial = None if warm is None else warm[: len(counts)]
+            if on_device:
+                with sorted_spikes_glm._float64_context():
+                    counts = jnp.asarray(counts, dtype=jnp.float64)
+            with warnings.catch_warnings(record=True) as record:
+                warnings.simplefilter("always")
+                coefficients = sorted_spikes_glm._fit_poisson_regressions(
+                    design_matrix,
+                    counts,
+                    weights,
+                    l2_penalty,
+                    penalty_matrix=None,
+                    rate_floor=EPS,
+                    initial_coefficients=initial,
+                    max_steps=max_steps,
+                    warn_on_nonconvergence=True,
+                )
+            # Without the gradient norm, which rounding changes.
+            return np.asarray(coefficients), [
+                str(w.message).split(": largest")[0] for w in record
+            ]
+
+        own, own_messages = fit(spikes)
+        padded, messages = fit(np.concatenate([spikes, np.zeros((5, spikes.shape[1]))]))
+        # The solver rounds coefficients to float32, in 64-bit mode too.
+        np.testing.assert_array_equal(
+            padded[n_cells:], floor[n_cells:].astype(np.float32)
+        )
+        padded = padded[:n_cells]
+        # Summing more cells in one call can round differently on some CPUs.
+        if case == "warm":  # one step, so no optimum to compare at
+            np.testing.assert_allclose(
+                padded, own, rtol=0, atol=NEWTON_STOP_COEFFICIENT_ATOL
+            )
+            assert padded[2, 0] - warm[2, 0] > RESET_INTERCEPT_SHIFT_MIN
+        else:
+            objectives = [
+                _poisson_objective64(design_matrix, spikes, weights, c, l2_penalty)
+                for c in (padded, own)
+            ]
+            np.testing.assert_allclose(
+                *objectives,
+                rtol=0,
+                atol=LEAST_SQUARES_OBJECTIVE_ATOL
+                if case == "singular"
+                else NEWTON_STOP_OBJECTIVE_ATOL,
+            )
+        words = {"cold": [], "warm": ["converged"], "singular": ["singular"]}[case]
+        assert len(messages) == len(words)
+        assert all(word in m for word, m in zip(words, messages, strict=True))
+        assert messages == [
+            m.replace(f"of {n_cells} cells", f"of {n_cells + 5} cells")
+            for m in own_messages
+        ]
+
     @pytest.fixture
     def device_newton_chunks(self, monkeypatch):
         """Force the device Newton solve; the cells of each of its chunks."""

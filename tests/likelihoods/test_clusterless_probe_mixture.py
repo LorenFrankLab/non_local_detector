@@ -55,10 +55,12 @@ from tests.conftest import (
     assert_finite_allclose,
     assert_within,
     scaled,
+    traced_peak,
 )
 from tests.likelihoods.conftest import (
     REGROUPED_FLOAT32,
     capture_variational_fits,
+    count_compilations,
     variational_fit_argument,
 )
 
@@ -1485,9 +1487,10 @@ def test_spike_batch_pivots_are_each_electrodes_median_mark():
 
 def test_cell_count_matrix_joins_device_counts_on_the_device():
     """Every electrode's position-cell counts, without its padding components,
-    joined one row per rate map: device counts give the host counts' float64
-    matrix, joined on their device without a read-back. The electrodes'
-    padded widths differ, as electrodes of different batches' may."""
+    joined one row per rate map, and zero rows for the padding maps: device
+    counts give the host counts' float64 matrix, joined on their device
+    without a read-back. The electrodes' padded widths differ, as electrodes
+    of different batches' may."""
     import types
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
@@ -1503,7 +1506,8 @@ def test_cell_count_matrix_joins_device_counts_on_the_device():
     for counts, n in zip(host_counts, n_components, strict=True):
         counts[:, n:] = -1.0  # the padding; zero from an E-step, -1 to be seen
     run = types.SimpleNamespace(
-        _templates=[types.SimpleNamespace(n_components=n) for n in n_components]
+        _templates=[types.SimpleNamespace(n_components=n) for n in n_components],
+        n_padded_maps=20,
     )
 
     def count_matrix(counts):
@@ -1515,7 +1519,8 @@ def test_cell_count_matrix_joins_device_counts_on_the_device():
         ]
         return _EMRun._cell_count_matrix(run, statistics)
 
-    expected = np.concatenate(
+    expected = np.zeros((20, n_cells))
+    expected[:16] = np.concatenate(
         [c[:, :n].T for c, n in zip(host_counts, n_components, strict=True)]
     )
     host = count_matrix(host_counts)
@@ -1530,6 +1535,28 @@ def test_cell_count_matrix_joins_device_counts_on_the_device():
     assert device.dtype == jnp.float64
     assert device.devices() == device_counts[0].devices()
     np.testing.assert_array_equal(np.asarray(device), expected)
+
+
+@pytest.mark.parametrize("n_padded_maps", [100, 400])
+def test_host_cell_count_matrix_is_built_once(n_padded_maps):
+    """The matrix is large with many position cells, so neither its maps nor
+    its padding are allocated a second time on the way."""
+    import types
+
+    n_cells, n_components = 10_000, 25
+    run = types.SimpleNamespace(
+        _templates=[types.SimpleNamespace(n_components=n_components)] * 4,
+        n_padded_maps=n_padded_maps,
+    )
+    statistics = [
+        types.SimpleNamespace(cell_counts=np.ones((n_cells, n_components)))
+        for _ in range(4)
+    ]
+    matrix, peak = traced_peak(
+        lambda: clusterless_probe_mixture._EMRun._cell_count_matrix(run, statistics)
+    )
+    assert matrix.shape == (n_padded_maps, n_cells)
+    assert peak < 1.1 * matrix.nbytes
 
 
 def _initial_probe_mixture(
@@ -1635,7 +1662,7 @@ def _assert_statistics_match(device, host):
 
 @pytest.mark.parametrize(
     ("n_mark_components", "mark_scale", "n_padding_components"),
-    [(6, 1.0, 0), (9, 0.02, 1)],
+    [(6, 1.0, 0), (9, 0.02, 15)],
     ids=["unpadded components", "padded components"],
 )
 @pytest.mark.parametrize(
@@ -1657,12 +1684,12 @@ def test_device_position_free_statistics_match_the_host(
     (iteration 0) are the host's up to float64 rounding, by one-hot products
     and by cell runs (the path for many position cells, forced here): full
     support, local supports with a factor-analysis rank, and heavy tails,
-    each with a component count the kernel takes as it is and with one it
-    pads. The padded case scales the marks to whitened norms of about 2 to 6,
+    each with the mixture's own component count and padded to well over twice
+    as many, as where many more are requested than fitted.
+    The padded case scales the marks to whitened norms of about 2 to 6,
     near enough to 0 that a padding component (mean 0, identity covariance)
     would take responsibility if it were not masked."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
-    from non_local_detector.likelihoods.common.padding import padded_tile_count
 
     if one_hot_most_cells is not None:
         monkeypatch.setattr(
@@ -1676,10 +1703,7 @@ def test_device_position_free_statistics_match_the_host(
         n_mark_components=n_mark_components,
         mark_scale=mark_scale,
     )
-    assert (
-        padded_tile_count(mixture.n_components) - mixture.n_components
-        == n_padding_components
-    )
+    n_padded = mixture.n_components + n_padding_components
     whitened = mixture.whiten_marks(marks)
     log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(marks))
     spikes = _position_free_events(len(marks))
@@ -1687,10 +1711,10 @@ def test_device_position_free_statistics_match_the_host(
     # the default device.
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = cpm._position_free_statistics(
-        mixture, whitened, np.log(12.0), log_background, *spikes
+        mixture, whitened, np.log(12.0), log_background, *spikes, n_padded
     )
     device = cpm._position_free_statistics_device(
-        mixture, whitened, np.log(12.0), log_background, *spikes
+        mixture, whitened, np.log(12.0), log_background, *spikes, n_padded
     )
     _assert_statistics_match(device, host)
 
@@ -1735,30 +1759,34 @@ def test_device_position_free_statistics_run_during_the_accelerator_turn(
         np.log(12.0),
         np.random.default_rng(0).normal(-25.0, 5.0, len(whitened)),
         *_position_free_events(len(whitened)),
+        mixture.n_components,
     )
     assert len(outside) > 1
     assert not any(outside)
 
 
+@pytest.mark.parametrize("by_runs", [False, True], ids=["one-hot", "cell runs"])
 @pytest.mark.parametrize(
     ("block", "spike_counts"),
     [
-        pytest.param(None, (130, 171, 213, 256), id="one-padded-block"),
+        pytest.param(512, (40, 130, 260), id="below-one-block"),
         pytest.param(64, (130, 250), id="several-blocks"),
     ],
 )
 def test_device_position_free_statistics_share_kernels_across_spike_counts(
-    block, spike_counts, monkeypatch
+    block, spike_counts, by_runs, monkeypatch
 ):
     """Electrodes with different spike counts share one compiled device kernel
     (the dispatch is forced each way, so this holds on a CPU and on an
-    accelerator): spike counts in one padded size below a block, and spike
-    counts of several blocks, which go through block by block. The padding
-    rows leave the counts and masses equal to the host's."""
+    accelerator): spike counts below a block, which pad to a full one
+    whatever power of two they round up to, and spike counts of several
+    blocks, which go through block by block. The padding rows leave the
+    counts and masses equal to the host's."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
-    if block is not None:
-        monkeypatch.setattr(cpm, "_POSITION_FREE_BLOCK", block)
+    monkeypatch.setattr(cpm, "_POSITION_FREE_BLOCK", block)
+    if by_runs:
+        monkeypatch.setattr(cpm, "_POSITION_FREE_ONE_HOT_MOST_CELLS", 0)
 
     marks, mixture = _small_probe_mixture()
     log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(marks))
@@ -1770,7 +1798,12 @@ def test_device_position_free_statistics_share_kernels_across_spike_counts(
     def statistics():
         return [
             cpm._position_free_statistics(
-                mixture, w, log_rate, log_background[: len(w)], *events
+                mixture,
+                w,
+                log_rate,
+                log_background[: len(w)],
+                *events,
+                mixture.n_components,
             )
             for w, events in zip(whitened, spikes, strict=True)
         ]
@@ -1780,7 +1813,9 @@ def test_device_position_free_statistics_share_kernels_across_spike_counts(
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = statistics()
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
-    kernel = cpm._position_free_statistics_block
+    kernel = (
+        cpm._position_free_run_block if by_runs else cpm._position_free_statistics_block
+    )
     kernel.clear_cache()
     device = statistics()
     assert kernel._cache_size() == 1
@@ -1808,7 +1843,7 @@ def test_device_position_free_statistics_sum_by_cell_runs_above_the_threshold(
     n_cells = spikes[2]
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = cpm._position_free_statistics(
-        mixture, whitened, np.log(12.0), log_background, *spikes
+        mixture, whitened, np.log(12.0), log_background, *spikes, mixture.n_components
     )
     monkeypatch.setattr(cpm, "_POSITION_FREE_BLOCK", 64)
     monkeypatch.setattr(
@@ -1823,40 +1858,57 @@ def test_device_position_free_statistics_sum_by_cell_runs_above_the_threshold(
 
         monkeypatch.setattr(cpm, name, spy)
     device = cpm._position_free_statistics_device(
-        mixture, whitened, np.log(12.0), log_background, *spikes
+        mixture, whitened, np.log(12.0), log_background, *spikes, mixture.n_components
     )
     assert calls == [kernel_used] * 5
     _assert_statistics_match(device, host)
 
 
-def test_device_position_free_statistics_take_fewer_rows_with_many_cells(
-    monkeypatch,
+@pytest.mark.parametrize(
+    ("bound", "by_runs"),
+    [
+        ("_CELL_ARRAY_BYTES", False),
+        ("_POSITION_FREE_ARRAY_BYTES", False),
+        ("_POSITION_FREE_ARRAY_BYTES", True),
+    ],
+    ids=["cells", "components", "components, cell runs"],
+)
+def test_device_position_free_statistics_take_fewer_rows_with_large_arrays(
+    bound, by_runs, monkeypatch
 ):
     """Blocks hold fewer rows where the one-hot spread of many position cells
-    would exceed ``_CELL_ARRAY_BYTES``; the sums are the host's."""
+    would exceed ``_CELL_ARRAY_BYTES``, or a (rows, components, local width)
+    array, padding components included, ``_POSITION_FREE_ARRAY_BYTES``; the
+    sums are the host's."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     marks, mixture = _small_probe_mixture()
     whitened = mixture.whiten_marks(marks)[:300]
     log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(whitened))
     spikes = _position_free_events(len(whitened))
-    n_cells = spikes[2]
+    n_padded = 2 * mixture.n_components
+    arguments = (mixture, whitened, np.log(12.0), log_background, *spikes, n_padded)
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
-    host = cpm._position_free_statistics(
-        mixture, whitened, np.log(12.0), log_background, *spikes
-    )
-    monkeypatch.setattr(cpm, "_CELL_ARRAY_BYTES", 16 * n_cells * 64)
+    host = cpm._position_free_statistics(*arguments)
+    if by_runs:
+        monkeypatch.setattr(cpm, "_POSITION_FREE_ONE_HOT_MOST_CELLS", 0)
+    row_bytes = {
+        "_CELL_ARRAY_BYTES": 16 * spikes[2],
+        "_POSITION_FREE_ARRAY_BYTES": 8 * n_padded * mixture.local_width,
+    }[bound]
+    # One byte under the array of 128 rows.
+    monkeypatch.setattr(cpm, bound, 128 * row_bytes - 1)
+    name = "_position_free_run_block" if by_runs else "_position_free_statistics_block"
+    kernel = getattr(cpm, name)
     rows = []
-    kernel = cpm._position_free_statistics_block
 
-    def spy(marks, *args, **kwargs):
-        rows.append(len(marks))
-        return kernel(marks, *args, **kwargs)
+    def spy(*args, **kwargs):
+        # The cell runs' kernel takes the sums and the layout before the marks.
+        rows.append(len(args[2 if by_runs else 0]))
+        return kernel(*args, **kwargs)
 
-    monkeypatch.setattr(cpm, "_position_free_statistics_block", spy)
-    device = cpm._position_free_statistics_device(
-        mixture, whitened, np.log(12.0), log_background, *spikes
-    )
+    monkeypatch.setattr(cpm, name, spy)
+    device = cpm._position_free_statistics_device(*arguments)
     assert rows == [64] * 5
     _assert_statistics_match(device, host)
 
@@ -4877,15 +4929,15 @@ def test_local_support_e_step_by_projection_matches_the_woodbury_e_step(mark_sca
 
 @pytest.mark.parametrize(
     ("use_geometry", "shapes"),
-    [(True, ((12, 9), (10, 10))), (False, ((8, 5), (7, 5)))],
+    [(True, ((12, 9), (10, 4))), (False, ((8, 5), (7, 3)))],
     ids=["local supports", "full supports"],
 )
 def test_device_position_free_statistics_share_a_kernel_across_mixture_shapes(
     monkeypatch, use_geometry, shapes
 ):
-    """Mixtures whose channel counts round up to the same power of two and
-    whose component counts pad to the same size share one compiled device
-    kernel (the dispatch is forced each way), and each one's counts and
+    """Mixtures whose channel counts round up to the same power of two share
+    one compiled device kernel, given one padded component count, whatever
+    their own (the dispatch is forced each way), and each one's counts and
     masses equal the host's: on local supports, or with components that
     span every channel, the narrower one's spanning the kernel's padding
     channel in a padding slot."""
@@ -4907,17 +4959,18 @@ def test_device_position_free_statistics_share_a_kernel_across_mixture_shapes(
     log_rate = np.log(12.0)
     kernel = cpm._position_free_statistics_block
     kernel.clear_cache()
+    n_padded = max(mixture.n_components for _, mixture in cases)
     for marks, mixture in cases:
         whitened = mixture.whiten_marks(marks)[:500]
         log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(whitened))
         spikes = _position_free_events(len(whitened))
         monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
         host = cpm._position_free_statistics(
-            mixture, whitened, log_rate, log_background, *spikes
+            mixture, whitened, log_rate, log_background, *spikes, n_padded
         )
         monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
         device = cpm._position_free_statistics(
-            mixture, whitened, log_rate, log_background, *spikes
+            mixture, whitened, log_rate, log_background, *spikes, n_padded
         )
         _assert_statistics_match(device, host)
     assert kernel._cache_size() == 1
@@ -5040,6 +5093,262 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     # and unpadded products round differently, by a few float32 roundings
     # that five EM iterations carry into the mixtures and rate maps.
     _assert_same_fit(shared, separate, float32_rounding=True)
+
+
+def _own_rate_map_counts(monkeypatch):
+    """Undo the padding of the EM runs' rate maps: each run has its own count."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    fit_initial_mixtures = cpm._fit_initial_mixtures
+
+    def unpadded(runs):
+        fit_initial_mixtures(runs)
+        for run in runs:
+            run.n_padded_maps = sum(fit.mixture.n_components for fit in run.initial)
+
+    monkeypatch.setattr(cpm, "_fit_initial_mixtures", unpadded)
+
+
+@pytest.mark.parametrize(
+    ("device_statistics", "one_batch"),
+    [(False, False), (True, True), (True, False)],
+    ids=["host statistics", "device statistics", "device statistics, split batches"],
+)
+def test_runs_of_different_component_totals_share_the_compiled_fit(
+    device_statistics, one_batch, monkeypatch, em_runs
+):
+    """On an accelerator (forced on the CPU) the compiled calls listed below,
+    which take the rate maps or one electrode's mixture, are each compiled
+    once for all EM runs and electrodes. The runs' rate maps, one per component, are
+    padded to one count: here the inner-validation run without the first
+    electrode's last cluster fits 13 components and the others 14, all
+    padded to 14 (``n_padded_maps``). The electrodes' 9, 3 and 2 components
+    are padded to the 12 requested in the starting statistics and in the
+    final check of the marks, also where the E-step's batches split by component
+    count (without the device statistics, or past the memory budget of one
+    batch). A run of its own count would compile each rate-map call
+    again."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+    from non_local_detector.likelihoods import sorted_spikes_glm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda array: True)
+    if not device_statistics:
+        monkeypatch.setattr(
+            cpm._EMRun, "_device_sums_apply", lambda self, mixture: False
+        )
+    elif not one_batch:
+        # One byte under the counts of 3 electrodes, 204 cells and 12 components.
+        monkeypatch.setattr(cpm, "_CELL_ARRAY_BYTES", 3 * 204 * 12 * 8 - 1)
+    kernels = [
+        sorted_spikes_glm._poisson_regression_sums,
+        sorted_spikes_glm._poisson_hessian_sums,
+        sorted_spikes_glm._poisson_data_change_sums,
+        sorted_spikes_glm._newton_directions_float64,
+        cpm._expected_count,
+        cpm._position_free_statistics_block,
+        cpm._best_component_distance_block,
+    ]
+    if one_batch:  # these also take the shape of each batch
+        kernels += [
+            cpm._device_count_matrix,
+            cpm._padded_batch_inputs,
+            cpm._batch_log_rates,
+        ]
+    for kernel in kernels:
+        kernel.clear_cache()
+    _fit_separated_clusters((9, 3, 2), n_mark_components=12, em_validation_blocks=2)
+    runs = list(dict.fromkeys(em_runs))
+    assert all(run._device_statistics == device_statistics for run in runs)
+    assert {len(run.batches) for run in runs} == {1 if one_batch else 3}
+    # The case: the runs' own totals differ.
+    assert sorted(len(run.coefficients) for run in runs) == [13, 14, 14]
+    assert {run.cell_rates.shape[1] for run in runs} == {14}
+    assert {run.n_padded_components for run in runs} == {12}
+    assert {kernel.__name__: kernel._cache_size() for kernel in kernels} == {
+        kernel.__name__: 1 for kernel in kernels
+    }
+
+
+@pytest.mark.parametrize(
+    ("em_acceleration", "em_validation_blocks"),
+    [(None, 2), ("squarem", 2), (None, 0)],
+    ids=["plain", "squarem", "no validation"],
+)
+def test_refit_with_fewer_rate_maps_compiles_nothing(
+    em_acceleration, em_validation_blocks, monkeypatch, em_runs
+):
+    """On an accelerator (forced on the CPU), a refit whose EM runs fit 12 and
+    13 rate maps compiles no program after a fit whose runs have 13 and 14:
+    every run's maps are padded to 14 in every call that takes them, those
+    at SQUAREM's extrapolated parameters included. Without validation runs,
+    the first fit's one run has 14 maps, so no padding, and the refit's 13."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+    from non_local_detector.likelihoods import sorted_spikes_glm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda array: True)
+    # A program that an earlier test compiled would otherwise not be counted.
+    jax.clear_caches()
+
+    def fit(n_clusters):
+        em_runs.clear()
+        with count_compilations() as compiled:
+            model = _fit_separated_clusters(
+                n_clusters,
+                n_mark_components=12,
+                em_validation_blocks=em_validation_blocks,
+                n_em_iterations=3,
+                em_acceleration=em_acceleration,
+            )
+        # JAX 0.12 also compiles a trivial program per shape of a host array
+        # it uploads, here the fit's returned coefficients.
+        programs = [name for name in compiled if name != "jit(stage)"]
+        return model, {len(run.coefficients) for run in em_runs}, programs
+
+    # The case: other totals than the first fit's.
+    assert fit((9, 3, 2))[1] == ({13, 14} if em_validation_blocks else {14})
+    model, n_maps, compiled = fit((9, 2, 2))
+    assert n_maps == ({12, 13} if em_validation_blocks else {13})
+    if em_acceleration == "squarem":  # a steplength of 1 extrapolates nothing
+        assert any(
+            steplength > 1.0
+            for run in model["em_diagnostics"]["validation_runs"]
+            for steplength in run["squarem_steplengths"]
+        )
+    assert compiled == []
+
+
+def test_rate_maps_are_not_padded_on_the_cpu(monkeypatch, em_runs):
+    """On the CPU every EM run keeps its own number of rate maps, so its
+    float32 sums, and with them the fit, are those of the unpadded arrays."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
+    _fit_separated_clusters((9, 3, 2), n_mark_components=12, em_validation_blocks=2)
+    runs = list(dict.fromkeys(em_runs))
+    n_maps = [len(run.coefficients) for run in runs]
+    assert sorted(n_maps) == [13, 14, 14]
+    assert [run.cell_rates.shape[1] for run in runs] == n_maps
+
+
+def test_padding_rate_maps_have_no_rate_at_extrapolated_parameters(
+    monkeypatch, em_runs
+):
+    """SQUAREM scores the parameter vectors it extrapolates
+    (``set_parameters``): there too the padding maps have rate 0 and the
+    penalized log likelihood is the unpadded run's."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    monkeypatch.setattr(cpm, "padded_tile_count", lambda n: -(-n // 8) * 8 + 8)
+    _fit_separated_clusters((9, 3, 2), n_mark_components=12)
+    run = em_runs[-1]
+    n_maps = len(run.coefficients)
+    vector = 0.99 * run.parameters()  # a new vector, as an extrapolation gives
+    padded = run._e_step_at(vector)
+    rates = np.asarray(run.cell_rates)
+    assert rates.shape[1] == run.n_padded_maps == 24 > n_maps
+    np.testing.assert_array_equal(rates[:, n_maps:], 0.0)
+
+    run.n_padded_maps = n_maps
+    own = run._e_step_at(vector.copy())
+    assert run.cell_rates.shape[1] == n_maps
+    np.testing.assert_allclose(padded, own, **FLOAT32_RELATIVE)
+
+
+@pytest.mark.parametrize(
+    "device_statistics", [False, True], ids=["host statistics", "device statistics"]
+)
+def test_padding_rate_maps_change_nothing(
+    device_statistics, monkeypatch, em_runs, rate_maps_solved_to_optimum
+):
+    """The padding maps that give the EM runs one count of rate maps are no
+    part of the fit: they have no spikes and rate 0, so the expected
+    count and the training and validation log likelihoods are those of the
+    maps alone, as are the coefficients, their penalty, the parameter vector
+    and the rate caps. Against the fit of unpadded runs, to float32 rounding
+    (a sum over more maps rounds differently); the rate maps are compared at
+    their optima."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    if not device_statistics:
+        monkeypatch.setattr(
+            cpm._EMRun, "_device_sums_apply", lambda self, mixture: False
+        )
+    # Every run padded well past the count they would share.
+    monkeypatch.setattr(cpm, "padded_tile_count", lambda n: -(-n // 8) * 8 + 8)
+
+    fit = partial(
+        _fit_separated_clusters, (9, 3, 2), n_mark_components=12, em_validation_blocks=2
+    )
+    padded = fit()
+    run = em_runs[-1]
+    assert run._device_statistics == device_statistics
+    n_maps = sum(m.n_components for m in run.fitted)
+    assert run.cell_rates.shape[1] == run.n_padded_maps == 24
+    np.testing.assert_array_equal(np.asarray(run.cell_rates)[:, n_maps:], 0.0)
+    assert len(run.coefficients) == n_maps == 14
+    assert run.parameters().size == n_maps * run.coefficients.shape[1] + sum(
+        cpm._mixture_vector_size(mixture) for mixture in run.fitted
+    )
+
+    _own_rate_map_counts(monkeypatch)
+    own = fit()
+    assert em_runs[-1].cell_rates.shape[1] == n_maps
+    _assert_same_fit(padded, own, float32_rounding=True)
+    for key in ("n_iterations", "n_map_evaluations", "squarem_fallbacks"):
+        assert padded["em_diagnostics"][key] == own["em_diagnostics"][key]
+    np.testing.assert_allclose(
+        np.log(np.concatenate(padded["rate_caps"])),
+        np.log(np.concatenate(own["rate_caps"])),
+        rtol=0.0,
+        atol=SHARED_FIT_LOG_RATE_MAP_ATOL,
+    )
+
+
+def test_one_electrode_kernels_pad_to_the_tiles_where_they_exceed_the_request(
+    monkeypatch, em_runs
+):
+    """Each tile starts a component of its own, so a tiled shank can have
+    more components than requested: the device kernels of one electrode at a
+    time (forced on the CPU) then pad to the tiles of the shank with the
+    most, here 6 with one component requested."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    fitted = _fit_tiled_probes()
+    assert [mixture.n_components for mixture in fitted["mark_mixtures"]] == [6, 4]
+    assert em_runs[-1].n_padded_components == 6
+
+
+def test_reml_prior_is_selected_without_the_padding_maps(monkeypatch, em_runs):
+    """The smoothness prior is selected on the counts of the run's own rate
+    maps, one row per component, without the zero rows that pad every run's
+    maps to one count on an accelerator (forced on the CPU)."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    monkeypatch.setattr(cpm, "padded_tile_count", lambda n: n + 5)
+    selected_on = []
+
+    def no_prior(prepared, environment, counts, log_rate_prior_std):
+        selected_on.append(counts)
+
+    monkeypatch.setattr(cpm.rate_map_prior, "select_log_rate_prior", no_prior)
+    _fit_separated_clusters(
+        (9, 3, 2),
+        n_mark_components=12,
+        em_validation_blocks=2,
+        log_rate_smoothness_length="reml",
+    )
+    runs = list(dict.fromkeys(em_runs))
+    assert [run.n_padded_maps for run in runs] == [19] * 3
+    assert [len(counts) for counts in selected_on] == [
+        len(run.coefficients) for run in runs
+    ]
+    assert all(np.all(counts.sum(axis=1) > 0.0) for counts in selected_on)
 
 
 def test_refit_on_another_fold_shares_the_compiled_device_statistics_e_step(
@@ -5781,7 +6090,8 @@ def test_initial_fits_and_stationarity_check_follow_the_default_device(
     check = cpm.warn_on_transient_mark_blocks
 
     def recorded_check(*args, distance, **kwargs):
-        distances.append(distance)
+        # The device distance comes with its padded component count bound.
+        distances.append(getattr(distance, "func", distance))
         return check(*args, distance=distance, **kwargs)
 
     monkeypatch.setattr(cpm, "_map_in_threads", recorded_map)
@@ -6707,6 +7017,43 @@ class TestEdgeCasesAndInvariants:
             )
         )
         assert np.all(np.isfinite(ll))
+
+    @pytest.mark.parametrize("accelerator", [False, True], ids=["CPU", "accelerator"])
+    @pytest.mark.parametrize("last_spike", [0.0, 2.0], ids=["no run", "one run"])
+    def test_runs_without_spikes_fit_no_electrode(
+        self, last_spike, accelerator, monkeypatch
+    ):
+        """EM runs without a spike to fit, all of them or the inner-validation
+        run that holds out the only spikes (the first 2 of 10 s), fit no
+        electrode, on the CPU and on an accelerator (forced on the CPU)."""
+        monkeypatch.setattr(
+            clusterless_probe_mixture,
+            "_default_device_is_accelerator",
+            lambda: accelerator,
+        )
+        rec = _make_dense_probe_recording(n_channels=4, n_units=2, duration=10.0)
+        kept = rec["spike_times"][0] < last_spike
+        fits = last_spike > 0.0
+        assert np.any(kept) == fits
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            enc = fit_clusterless_probe_mixture_encoding_model(
+                rec["position_time"],
+                rec["position"],
+                [rec["spike_times"][0][kept]],
+                [rec["spike_waveform_features"][0][kept]],
+                rec["environment"],
+                noise_covariances=[np.eye(4) * 25.0],
+                n_em_iterations=1,
+                em_validation_blocks=2,
+                disable_progress_bar=True,
+            )
+        no_spikes = [w for w in caught if "no effective encoding" in str(w.message)]
+        (mixture,) = enc["mark_mixtures"]
+        assert (mixture is not None) == fits
+        assert len(no_spikes) == (not fits)
+        assert np.all(np.isfinite(enc["summed_ground_process_intensity"]))
+        assert np.any(enc["summed_ground_process_intensity"]) == fits
 
     def test_mark_integral_recovers_ground_process_intensity(self):
         """1-D mark integral of lambda(x, m) equals summed_ground_process_intensity."""
