@@ -2496,8 +2496,14 @@ def _fit_poisson_regressions(
             for whole, part in zip(fit, jax.device_get(refit), strict=True):
                 if whole.ndim:  # not the number of steps
                     whole[suspect] = part[: suspect.size]
-    # On the device: the M-steps of an EM read nothing else of the fit back.
-    fitted = jnp.asarray(fit.coefficients, dtype=jnp.result_type(float))
+    # On the device: the M-steps of an EM read nothing else of the fit back. Not
+    # tied to the device of the inputs, or the coefficients could not be used with
+    # arrays on another one.
+    tied = getattr(fit.coefficients, "committed", False)  # a host copy has no device
+    fitted = jnp.asarray(
+        np.asarray(fit.coefficients) if tied else fit.coefficients,
+        dtype=jnp.result_type(float),
+    )
     if not warn_on_nonconvergence:
         return fitted
     fit = jax.device_get(fit)

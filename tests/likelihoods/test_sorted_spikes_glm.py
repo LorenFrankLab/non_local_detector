@@ -1821,27 +1821,44 @@ def test_position_without_exposure_does_not_change_the_fitted_rates():
 
 
 _TWO_DEVICES_CHECK = """
+import itertools
+import warnings
+
 import jax
 import numpy as np
 
-from non_local_detector.likelihoods.sorted_spikes_glm import fit_poisson_regressions
+from non_local_detector.likelihoods import sorted_spikes_glm
+from non_local_detector.likelihoods.sorted_spikes_glm import (
+    fit_poisson_regressions,
+    glm_rates,
+)
 
-first, second = jax.devices()
+warnings.simplefilter("ignore")  # the singular systems
+devices = jax.devices()
 rng = np.random.default_rng(0)
-design = np.column_stack([np.ones(50), rng.normal(size=50)]).astype(np.float32)
-spikes = rng.poisson(1.0, (2, 50)).astype(np.float32)
-expected = np.asarray(fit_poisson_regressions(design, spikes, np.ones(50), 1.0))
-for one, other in [(first, second), (second, first)]:
-    fitted = fit_poisson_regressions(
-        jax.device_put(design, one), jax.device_put(spikes, other), np.ones(50), 1.0
+x = rng.normal(size=50)
+design = np.column_stack([np.ones(50), x, x]).astype(np.float32)
+spikes = rng.poisson(1.0, (3, 50)).astype(np.float32)
+# With and without padded cells, and with systems solved again by least squares.
+for padded, l2_penalty in itertools.product([False, True], [1.0, 0.0]):
+    sorted_spikes_glm._default_device_is_accelerator = lambda: padded
+    expected = np.asarray(
+        fit_poisson_regressions(design, spikes, np.ones(50), l2_penalty)
     )
-    assert fitted.devices() == {other}, fitted.devices()
-    np.testing.assert_array_equal(np.asarray(fitted), expected)
+    for one, other in itertools.product(devices, devices):
+        placed = jax.device_put(design, one)
+        fitted = fit_poisson_regressions(
+            placed, jax.device_put(spikes, other), np.ones(50), l2_penalty
+        )
+        np.testing.assert_array_equal(np.asarray(fitted), expected)
+        assert fitted.devices() == {devices[0]} and not fitted.committed
+        assert glm_rates(placed, fitted).devices() == {one}
 """
 
 
 def test_design_and_counts_may_be_on_different_devices():
-    """The fit runs on the counts' device.
+    """The coefficients are on the default device, wherever the inputs were, and
+    give rates with a design on either.
 
     Runs in a subprocess with two host devices, which must be set before JAX
     starts.
