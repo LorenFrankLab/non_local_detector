@@ -2855,7 +2855,10 @@ def _pair_density(
     In float64: the terms cancel down to the squared distance from each
     component's mean, which leaves an error of about float64 epsilon times the
     squared distance of the mean from the pivot over the component's smallest
-    variance.
+    variance. In simulated fits with a cluster 1e7 of its narrowest standard
+    deviations from the pivot the error did not matter; at 1e9 it could lose the
+    cluster. The farthest spikes of five recordings are 130 to 7,700 of the
+    narrowest component's away.
 
     Parameters
     ----------
