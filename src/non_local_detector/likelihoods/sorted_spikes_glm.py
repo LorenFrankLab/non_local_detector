@@ -1608,6 +1608,15 @@ def _least_squares_direction(
     return direction - basis @ (basis.T @ direction), jnp.any(null)
 
 
+def _times_exposure(weights: jax.Array, rate: jax.Array) -> jax.Array:
+    """``weights * rate``, and zero without exposure even where the rate overflows.
+
+    Nothing holds down the rate of a row without exposure. Zero times infinity
+    would make the row sums NaN, and the fit would refuse every longer step.
+    """
+    return jnp.where(weights > 0.0, weights * rate, 0.0)
+
+
 @partial(jax.jit, static_argnames=("block_rows",))
 def _poisson_regression_sums(
     design_matrix: jax.Array,
@@ -1657,8 +1666,9 @@ def _poisson_regression_sums(
         unfloored = jnp.exp(jnp.matmul(coefficients, X.T, precision=highest))
         above_floor = unfloored > rate_floor
         rate = jnp.where(above_floor, unfloored, rate_floor)
-        data = jnp.sum(jax.scipy.special.xlogy(y, rate) - w * rate, axis=1)
-        residual = jnp.where(above_floor, y - w * rate, 0.0)
+        expected = _times_exposure(w, rate)
+        data = jnp.sum(jax.scipy.special.xlogy(y, rate) - expected, axis=1)
+        residual = jnp.where(above_floor, y - expected, 0.0)
         return (
             sums[0] + data,
             sums[1] + jnp.matmul(residual, X, precision=highest),
@@ -1727,7 +1737,8 @@ def _poisson_hessian_sums(
         chunk_coefficients: jax.Array, design: jax.Array, exposure: jax.Array
     ) -> jax.Array:
         unfloored = jnp.exp(jnp.matmul(chunk_coefficients, design.T, precision=highest))
-        curvature = jnp.where(unfloored > rate_floor, exposure * unfloored, 0.0)
+        expected = _times_exposure(exposure, unfloored)
+        curvature = jnp.where(unfloored > rate_floor, expected, 0.0)
         return jnp.matmul(
             curvature, design[:, first] * design[:, second], precision=highest
         )
@@ -1834,7 +1845,7 @@ def _poisson_data_change_sums(
             rate * jnp.expm1(log_rate_change),
             jnp.where(new_above_floor, new_unfloored, rate_floor) - rate,
         )
-        return total + jnp.sum(y * log_change - w * rate_change, axis=1)
+        return total + jnp.sum(y * log_change - _times_exposure(w, rate_change), axis=1)
 
     return cast(
         jax.Array,

@@ -1159,6 +1159,31 @@ class TestBatchedPoissonRegression:
         shortest = np.linalg.pinv(design_matrix) @ log_rate_change
         assert_finite_allclose(direction[0], shortest, FLOAT64_RELATIVE)
 
+    def test_rate_that_overflows_without_exposure_does_not_stop_the_fit(self):
+        """The exposed rows' rates, 1 and 4, set a slope that makes the log rate
+        of a third row 1,386. Its rate overflows, but it has no exposure and no
+        spikes, so it adds nothing to the likelihood or its curvature."""
+        design_matrix = np.array([[1.0, 0.0], [1.0, 0.01], [1.0, 10.0]])
+        spikes = np.array([[10.0, 40.0, 0.0]])
+        weights = np.array([10.0, 10.0, 0.0])
+        coefficients = np.asarray(
+            fit_poisson_regressions(design_matrix, spikes, weights, 0.0)
+        )
+        np.testing.assert_allclose(
+            (coefficients @ design_matrix[:2].T)[0],
+            np.log([1.0, 4.0]),
+            rtol=0,
+            atol=FLOAT64_OPTIMUM_LOG_RATE_ATOL,
+        )
+        at_fit = [
+            sorted_spikes_glm.poisson_log_likelihood_and_hessian(
+                design_matrix[:rows], spikes[:, :rows], weights[:rows], coefficients
+            )
+            for rows in (2, 3)
+        ]
+        for without, with_row in zip(*at_fit, strict=True):
+            assert_finite_allclose(with_row, without, FLOAT32_RELATIVE)
+
     def test_one_singular_cell_does_not_change_the_others(self, newton_solves):
         """One cell's Newton system is singular: it starts above the rate
         floor on the last sixth of the track only, where the intercept and
