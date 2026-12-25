@@ -109,6 +109,7 @@ from non_local_detector.likelihoods.common import (
     get_position_at_time,
     host_floating,
     pad_rows,
+    padded_repair_count,
     poisson_row_log_likelihood,
     power_of_two_below,
     prepare_decode_rows,
@@ -1502,14 +1503,16 @@ _GLM_BLOCK_BYTES = 256 * 2**20
 # are solved together.
 _GLM_SOLVE_CHUNK_BYTES = 256 * 2**20
 # Smallest pivot, relative to its diagonal entry, with which a Newton system
-# summed in float32 is solved as it is. Rounding of the sums leaves pivots of up
-# to 7e-7 in singular systems (3 to 42,000 rows); those of 33,000 systems of
-# three recordings' fits were at least 2e-3.
+# summed in float32 is solved as it is. In singular systems rounding left pivots
+# of up to about 1e-6 (9 to 144 coefficients, 3 to 42,000 rows); at the starts
+# of three recordings' probe mixture fits (33,000 systems) they were at least
+# 2e-3.
 _GLM_MIN_PIVOT = 1e-5
 # Largest eigenvalue, relative to the system's largest, of a combination of
 # coefficients that counts as undetermined, in a system summed in float64 and
-# scaled to a unit diagonal. Rounding leaves up to 4e-15; from 1e-11 on,
-# combinations that a penalty of 1e-7 determines would count too.
+# scaled to a unit diagonal. Rounding left at most 2e-15. A larger threshold
+# would also drop combinations that only a small penalty determines: one of 1e-7
+# is already below this one beyond about 1e5 spikes.
 _GLM_NULL_EIGENVALUE = 1e-12
 
 
@@ -1856,7 +1859,6 @@ def _newton_solve(
     gradient_tol: jax.Array,
     max_steps: jax.Array,
     *,
-    cells: jax.Array,
     warm_start: jax.Array,
     block_rows: int,
     cells_per_chunk: int,
@@ -1867,8 +1869,9 @@ def _newton_solve(
     """Take every cell's damped Newton steps in one compiled call.
 
     See ``fit_poisson_regressions`` for the method. Call inside
-    ``_float64_context()``: the sums over rows are float32; the penalty, the
-    systems and the step tests are float64.
+    ``_float64_context()``: the sums over rows are in the precision of
+    ``design_matrix``, ``spikes`` and ``weights``; the penalty, the systems and
+    the step tests are float64, and the coefficients float32 values.
 
     Parameters
     ----------
@@ -1876,7 +1879,7 @@ def _newton_solve(
         ``n_rows`` is a multiple of ``block_rows``; padding rows have zero
         weight and spikes.
     spikes : jax.Array, shape (n_cells, n_rows)
-        float32 event mass per row and cell.
+        Event mass per row and cell.
     weights : jax.Array, shape (n_rows,)
         Exposure of each row.
     spike_sum : jax.Array, shape (n_cells,)
@@ -1894,8 +1897,6 @@ def _newton_solve(
         A cell stops once its gradient's inf-norm is at most this.
     max_steps : jax.Array, shape ()
         Most Newton steps.
-    cells : jax.Array, shape (n_cells,)
-        True for the cells to fit; the others take no step.
     warm_start : jax.Array, shape ()
         Whether to start from ``initial_coefficients`` instead of the cold
         start, an intercept-only model at each cell's mean rate.
@@ -1904,10 +1905,10 @@ def _newton_solve(
     solve_chunk : int
         Newton systems solved together.
     least_squares : bool
-        As in ``_newton_directions``, with the Hessians summed in float64: in
-        float32 sums, rounding hides which combinations have no curvature.
-        Without it a cell whose system may be singular stops there,
-        ``unsolved``.
+        As in ``_newton_directions``. Without it a cell whose system may be
+        singular stops there, ``unsolved``. With it the inputs should be
+        float64: rounding of float32 sums hides which combinations have no
+        curvature, and becomes a long step along those that have little.
 
     Returns
     -------
@@ -1917,8 +1918,7 @@ def _newton_solve(
     n_cells, n_coefficients = initial_coefficients.shape
     n_chunked_cells = -(-n_cells // cells_per_chunk) * cells_per_chunk
     weight_sum = jnp.maximum(total_exposure, EPS)
-    # The sums compare float32 rates with it.
-    float32_floor = rate_floor.astype(jnp.float32)
+    dtype = design_matrix.dtype  # of the sums over rows
 
     def to_float32(values: jax.Array) -> jax.Array:
         """Round to float32 values: XLA may drop a cast there and back, not this."""
@@ -1940,8 +1940,8 @@ def _newton_solve(
             design_matrix,
             spikes,
             weights,
-            coefficients.astype(jnp.float32),
-            float32_floor,
+            coefficients.astype(dtype),
+            rate_floor.astype(dtype),
             block_rows=block_rows,
         )
         penalized = coefficients @ penalty_matrix
@@ -1965,9 +1965,9 @@ def _newton_solve(
             design_matrix,
             spikes,
             weights,
-            coefficients.astype(jnp.float32),
-            step.astype(jnp.float32),
-            float32_floor,
+            coefficients.astype(dtype),
+            step.astype(dtype),
+            rate_floor.astype(dtype),
             block_rows=block_rows,
         ).astype(jnp.float64)
         penalty_change = jnp.sum(
@@ -1979,15 +1979,14 @@ def _newton_solve(
         coefficients: jax.Array, gradient: jax.Array
     ) -> tuple[jax.Array, jax.Array]:
         """``_newton_directions`` of every cell, ``solve_chunk`` at a time."""
-        dtype = jnp.float64 if least_squares else jnp.float32
         data_hessian = _poisson_hessian_sums(
-            design_matrix.astype(dtype),
-            weights.astype(dtype),
+            design_matrix,
+            weights,
             jnp.pad(
                 coefficients.astype(dtype),
                 ((0, n_chunked_cells - n_cells), (0, 0)),
             ),
-            float32_floor.astype(dtype),
+            rate_floor.astype(dtype),
             cells_per_chunk=cells_per_chunk,
             block_rows=hessian_rows,
         )
@@ -2093,7 +2092,7 @@ def _newton_solve(
             loss=loss,
             gradient=gradient,
             gradient_norm=gradient_norm,
-            active=cells & improvable(loss, gradient_norm),
+            active=improvable(loss, gradient_norm),
             unsolved=no_cell,
             singular=no_cell,
             n_steps=jnp.zeros((), dtype=max_steps.dtype),
@@ -2109,12 +2108,12 @@ def _row_blocks(
     Parameters
     ----------
     design_matrix : np.ndarray, shape (n_time, n_coefficients)
-        float32 design.
+        Design, in the precision of the sums, as are the others.
     spikes : np.ndarray or jax.Array, shape (n_cells, n_time)
-        float32 event mass per row and cell. A device array is padded on
-        its device, without a read-back.
+        Event mass per row and cell. A device array is padded on its device,
+        without a read-back.
     weights : np.ndarray, shape (n_time,)
-        float32 exposure per row.
+        Exposure per row.
 
     Returns
     -------
@@ -2128,7 +2127,12 @@ def _row_blocks(
     n_cells = spikes.shape[0]
     n_time, n_coefficients = design_matrix.shape
     block_rows = int(
-        np.clip(_GLM_BLOCK_BYTES // (4 * max(n_cells, 1) * n_coefficients), 1, n_time)
+        np.clip(
+            _GLM_BLOCK_BYTES
+            // (design_matrix.itemsize * max(n_cells, 1) * n_coefficients),
+            1,
+            n_time,
+        )
     )
     n_padded = -(-n_time // block_rows) * block_rows
     padding = n_padded - n_time
@@ -2142,7 +2146,7 @@ def _row_blocks(
     return design, counts, exposure, block_rows
 
 
-def _hessian_layout(n_cells: int, n_rows: int, n_coefficients: int) -> tuple[int, int]:
+def _hessian_layout(n_cells: int, design_matrix: jax.Array) -> tuple[int, int]:
     """Cells per chunk and rows per block of ``_poisson_hessian_sums``.
 
     Bounds each chunk's ``(n_chunk, n_pairs)`` sums, each block's
@@ -2151,12 +2155,12 @@ def _hessian_layout(n_cells: int, n_rows: int, n_coefficients: int) -> tuple[int
     entries. The chunks are as equal as the bound allows, so few padded cells
     are summed.
     """
+    n_rows, n_coefficients = design_matrix.shape
     n_pairs = n_coefficients * (n_coefficients + 1) // 2
-    largest_chunk = int(np.clip(_GLM_BLOCK_BYTES // (4 * n_pairs), 1, n_cells))
+    entries = _GLM_BLOCK_BYTES // design_matrix.itemsize
+    largest_chunk = int(np.clip(entries // n_pairs, 1, n_cells))
     cells_per_chunk = -(-n_cells // -(-n_cells // largest_chunk))
-    block_rows = int(
-        np.clip(_GLM_BLOCK_BYTES // (4 * max(n_pairs, cells_per_chunk)), 1, n_rows)
-    )
+    block_rows = int(np.clip(entries // max(n_pairs, cells_per_chunk), 1, n_rows))
     return cells_per_chunk, block_rows
 
 
@@ -2200,7 +2204,7 @@ def poisson_log_likelihood_and_hessian(
         spikes,
         np.asarray(weights, dtype=np.float32),
     )
-    cells_per_chunk, hessian_rows = _hessian_layout(n_cells, *design.shape)
+    cells_per_chunk, hessian_rows = _hessian_layout(n_cells, design)
     padded_cells = -(-n_cells // cells_per_chunk) * cells_per_chunk
     device_coefficients = jnp.asarray(coefficients, dtype=jnp.float32)
     data, _ = _poisson_regression_sums(
@@ -2255,10 +2259,11 @@ def fit_poisson_regressions(
     (``_newton_solve``). The sums over rows run in float32, in row blocks; each
     cell's small Newton system is solved in float64, so basis functions with
     almost no weighted support are not moved by float32 rounding. A cell with a
-    system that may be singular, because neither the data nor the penalty fix
-    some combination of the coefficients, is fitted again with its systems
-    summed in float64 and solved by least squares. That leaves such a
-    combination where it is, and the fit then warns, naming the cells. The
+    small pivot in one of its systems (``_GLM_MIN_PIVOT``), which may be
+    singular, is fitted again in float64, by least squares. Its steps leave out
+    the combinations of coefficients that neither the data nor the penalty
+    determine, whose values are then arbitrary, and the fit warns, naming the
+    cells. The
     optimizer works on the penalized objective divided by ``sum(weights)``, so
     the gradient
     tolerances are per second of exposure. A cell stops once that gradient's
@@ -2394,58 +2399,75 @@ def _fit_poisson_regressions(
         ridge[0] = 0.0
         penalty_matrix = np.diag(ridge)
 
-    design, counts, exposure, block_rows = _row_blocks(design_matrix, spikes, weights)
-    cells_per_chunk, hessian_rows = _hessian_layout(n_cells, *design.shape)
-    solve = partial(
-        _newton_solve,
-        design,
-        counts,
-        exposure,
-        spike_sum,
-        init,
-        penalty_matrix,
-        np.float64(total_exposure),
-        np.float64(rate_floor),
-        np.float64(GLM_GRADIENT_TOL),
-        np.int32(GLM_MAX_NEWTON_STEPS if max_steps is None else max_steps),
-        warm_start=np.bool_(warm_start),
-        block_rows=block_rows,
-        cells_per_chunk=cells_per_chunk,
-        hessian_rows=hessian_rows,
-        solve_chunk=power_of_two_below(
-            _GLM_SOLVE_CHUNK_BYTES // (8 * n_coefficients**2)
-        ),
-    )
-    with _float64_context():
-        fit: _NewtonState = jax.device_get(
-            solve(cells=np.ones(n_cells, dtype=bool), least_squares=False)
+    def solve(
+        design_matrix: np.ndarray,
+        spikes: np.ndarray | jax.Array,
+        weights: np.ndarray,
+        spike_sum: jax.Array,
+        init: np.ndarray,
+        *,
+        least_squares: bool,
+    ) -> _NewtonState:
+        design, counts, exposure, block_rows = _row_blocks(
+            design_matrix, spikes, weights
         )
-        unsolved = np.asarray(fit.unsolved)
-        if unsolved.any():
-            # Those cells again from the start, by the program that solves such
-            # systems: few fits have one, and it costs more to compile and run.
-            # The other cells keep their fit.
-            again = jax.device_get(solve(cells=unsolved, least_squares=True))
-            fit = again._replace(
-                **{
-                    name: np.where(
-                        unsolved[:, None] if name == "coefficients" else unsolved,
-                        getattr(again, name),
-                        getattr(fit, name),
-                    )
-                    for name in ("coefficients", "loss", "gradient_norm", "singular")
-                }
+        cells_per_chunk, hessian_rows = _hessian_layout(len(init), design)
+        state = _newton_solve(
+            design,
+            counts,
+            exposure,
+            spike_sum,
+            init,
+            penalty_matrix,
+            np.float64(total_exposure),
+            np.float64(rate_floor),
+            np.float64(GLM_GRADIENT_TOL),
+            np.int32(GLM_MAX_NEWTON_STEPS if max_steps is None else max_steps),
+            warm_start=np.bool_(warm_start),
+            block_rows=block_rows,
+            cells_per_chunk=cells_per_chunk,
+            hessian_rows=hessian_rows,
+            solve_chunk=power_of_two_below(
+                _GLM_SOLVE_CHUNK_BYTES // (8 * n_coefficients**2)
+            ),
+            least_squares=least_squares,
+        )
+        return cast(_NewtonState, jax.device_get(state))
+
+    with _float64_context():
+        fit = solve(
+            design_matrix, spikes, weights, spike_sum, init, least_squares=False
+        )
+        unsolved = np.flatnonzero(fit.unsolved)
+        if unsolved.size:
+            # Those cells again from the start, in float64 and by least squares:
+            # few fits have one, and it costs more to compile and run. The other
+            # cells keep their fit. Repeats of the last cell bring their number
+            # to a power of two, so that few shapes compile.
+            n_solved = padded_repair_count(unsolved.size)
+            chosen = np.pad(unsolved, (0, n_solved - unsolved.size), mode="edge")
+            again = solve(
+                design_matrix.astype(np.float64),
+                spikes[chosen].astype(np.float64),
+                weights.astype(np.float64),
+                spike_sum[chosen],
+                init[chosen],
+                least_squares=True,
             )
+            fit = jax.tree.map(np.array, fit)
+            for whole, part in zip(fit, again, strict=True):
+                if whole.ndim:  # not the number of steps
+                    whole[unsolved] = part[: unsolved.size]
     if np.any(fit.singular):
         cells = np.flatnonzero(fit.singular).tolist()
         warnings.warn(
             f"GLM Poisson regression had a singular Newton system for "
             f"{len(cells)} of {n_cells} cells (indices {cells[:20]}), so those "
-            f"steps used least squares. Some coefficients are then not "
-            f"identified by the data, e.g. a basis function without weighted "
-            f"exposure when l2_penalty is 0; least squares leaves those "
-            f"combinations at their starting values. Use a positive l2_penalty "
-            f"to identify them.",
+            f"steps used least squares. The data and the penalty then do not "
+            f"determine some combinations of the coefficients to float64 "
+            f"precision, e.g. a basis function without weighted exposure when "
+            f"l2_penalty is 0; the values of those combinations are arbitrary. "
+            f"Use a larger l2_penalty to determine them.",
             NumericalWarning,
             stacklevel=user_stacklevel(),
         )

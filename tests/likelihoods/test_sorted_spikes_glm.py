@@ -89,6 +89,9 @@ NEWTON_STOP_OBJECTIVE_ATOL = 1e-8
 # Least-squares directions converge less tightly than Newton steps (objectives
 # 4e-8 apart on Linux CI).
 LEAST_SQUARES_OBJECTIVE_ATOL = 1e-7
+# Coefficients of a combination whose true ones are at most 1; steps of rounding
+# left them above 1e4.
+COMBINATION_COEFFICIENT_MAX = 10.0
 # Effect sizes: weights, the penalty's scaling and the penalty matrix change
 # the fit by more than these; a reset cell's intercept moves by more than 1.
 WEIGHTED_FIT_DIFFERENCE_RTOL = 0.1
@@ -416,6 +419,27 @@ class _DampedNewton64(NamedTuple):
     coefficients: np.ndarray  # (n_cells, n_coefficients)
     restarted: list[int]  # cells that took their cold start instead
     halvings: np.ndarray  # (n_steps, n_cells) step halvings
+
+
+def _newton_decrease(design_matrix, spikes, weights, coefficients, l2_penalty):
+    """Decrease of each cell's objective a float64 Newton step predicts.
+
+    Near zero at the optimum; per unit of exposure, as the objective.
+    """
+    design_matrix, spikes, weights = (
+        np.asarray(value, dtype=np.float32).astype(np.float64)
+        for value in (design_matrix, spikes, weights)
+    )
+    penalty = l2_penalty * np.eye(design_matrix.shape[1])
+    penalty[0, 0] = 0.0
+    decrease = np.empty(len(spikes))
+    for cell, beta in enumerate(coefficients.astype(np.float64)):
+        expected = weights * np.exp(design_matrix @ beta)
+        gradient = design_matrix.T @ (expected - spikes[cell]) + 2 * penalty @ beta
+        hessian = (design_matrix.T * expected) @ design_matrix + 2 * penalty
+        step = np.linalg.lstsq(hessian, gradient, rcond=1e-15)[0]
+        decrease[cell] = 0.5 * gradient @ step / weights.sum()
+    return decrease
 
 
 def _damped_newton64(
@@ -1162,18 +1186,16 @@ class TestBatchedPoissonRegression:
         solves = []
 
         def recorded(*args, **kwargs):
-            solves.append((kwargs["cells"], solve(*args, **kwargs)))
-            return solves[-1][1]
+            solves.append(solve(*args, **kwargs))
+            return solves[-1]
 
         monkeypatch.setattr(sorted_spikes_glm, "_newton_solve", recorded)
         together, messages = fit(np.arange(len(true)))
-        assert [cells.tolist() for cells, _ in solves] == [
-            [True] * 5,
-            (~others).tolist(),
-        ]
+        # The second solve takes the one cell alone.
+        assert [len(state.coefficients) for state in solves] == [5, 1]
         np.testing.assert_array_equal(
             together[others],
-            np.asarray(solves[0][1].coefficients)[others].astype(together.dtype),
+            np.asarray(solves[0].coefficients)[others].astype(together.dtype),
         )
         assert len(messages) == 1
         assert (
@@ -1235,18 +1257,32 @@ class TestBatchedPoissonRegression:
             fitted = np.asarray(
                 fit_poisson_regressions(design_matrix, spikes, weights, l2_penalty)
             )
-        design, counts, exposure = (
-            np.asarray(value, dtype=np.float32).astype(np.float64)
-            for value in (design_matrix, spikes, weights)
-        )
-        penalty = np.diag([0.0] + [l2_penalty] * (design.shape[1] - 1))
-        for cell in np.flatnonzero(counts.sum(axis=1)):
-            beta = fitted[cell].astype(np.float64)
-            expected = exposure * np.exp(design @ beta)
-            gradient = design.T @ (expected - counts[cell]) + 2 * penalty @ beta
-            hessian = (design.T * expected) @ design + 2 * penalty
-            decrease = 0.5 * gradient @ np.linalg.solve(hessian, gradient)
-            assert decrease / exposure.sum() < LEAST_SQUARES_OBJECTIVE_ATOL
+        decrease = _newton_decrease(design_matrix, spikes, weights, fitted, l2_penalty)
+        assert np.all(decrease[spikes.sum(axis=1) > 0] < LEAST_SQUARES_OBJECTIVE_ATOL)
+
+    def test_weakly_penalized_combination_takes_no_step_of_rounding(self):
+        """One basis function is a combination of two others, and only a
+        penalty of 1e-7 determines their weights. The gradient along that
+        combination is far below the rounding of float32 sums, which divided
+        by its curvature would be a step of thousands: the fit would keep
+        offsetting coefficients of 1e4 and pay their penalty. The combination
+        is below ``_GLM_NULL_EIGENVALUE`` here, so the fit warns."""
+        rng = np.random.default_rng(3)
+        n_time, l2_penalty = 300, 1e-7
+        # Multiples of 1/256, so that the combination is exact in float32.
+        x, z = np.round(rng.normal(size=(2, n_time)) * 0.5 * 256) / 256
+        design_matrix = np.column_stack([np.ones(n_time), x, x + z / 32, z])
+        weights = rng.exponential(1.0, n_time)
+        weights = (weights * 1e5 / weights.sum()).astype(np.float32)
+        rates = np.exp(design_matrix @ [1.0, 0.8, -0.3, 0.5])
+        spikes = rng.poisson(rates * weights, (4, n_time)).astype(float)
+        with pytest.warns(NumericalWarning, match="singular"):
+            fitted = np.asarray(
+                fit_poisson_regressions(design_matrix, spikes, weights, l2_penalty)
+            )
+        assert np.abs(fitted).max() < COMBINATION_COEFFICIENT_MAX
+        decrease = _newton_decrease(design_matrix, spikes, weights, fitted, l2_penalty)
+        assert np.all(decrease < LEAST_SQUARES_OBJECTIVE_ATOL)
 
     @pytest.mark.parametrize("copy", [True, False], ids=["copy", "combination"])
     def test_dependent_basis_functions_are_solved_by_least_squares(self, problem, copy):
