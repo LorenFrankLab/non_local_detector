@@ -20,6 +20,7 @@ from non_local_detector import (
 from non_local_detector.exceptions import NotFittedError, ValidationError
 from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
+    mark_reference,
 )
 from non_local_detector.likelihoods.common import RATE_EPS_HZ
 from non_local_detector.likelihoods.mark_reference import (
@@ -36,6 +37,7 @@ from tests.conftest import (
     FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     em_stops_at_max_iter,
+    traced_peak,
 )
 from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
@@ -542,6 +544,57 @@ def test_mark_reference_parameters_are_read_only():
         reference.location[0] = 1.0
     with pytest.raises(ValueError, match="read-only"):
         reference.scale[0] = 2.0
+
+
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i2", ">f8"])
+@pytest.mark.parametrize("layout", ["C", "F", "strided"])
+def test_log_density_does_not_depend_on_the_blocks(monkeypatch, dtype, layout):
+    """Bit for bit, wherever the blocks end, and without writing to the marks."""
+    n_features = 32
+    # Not the default degrees of freedom, which the formula must not assume.
+    reference = MarkReference(
+        np.linspace(900.0, 1100.0, n_features),
+        np.geomspace(1.0, 100.0, n_features),
+        degrees_of_freedom=5.0,
+    )
+    rng = np.random.default_rng(3)
+    for n_spikes in range(11):
+        marks = rng.normal(1000.0, 300.0, (n_spikes, n_features)).astype(dtype)
+        if layout == "strided":
+            marks = marks.repeat(2, axis=0).repeat(2, axis=1)[::2, ::2]
+        else:
+            marks = np.array(marks, order=layout)
+        before = marks.copy()
+        in_one_block = reference.log_density(marks)
+        expected = student_t.logpdf(
+            marks, df=5.0, loc=reference.location, scale=reference.scale
+        ).sum(axis=1)
+        np.testing.assert_allclose(in_one_block, expected, **FLOAT64_RELATIVE)
+        # Blocks of four spikes, then of fewer values than one spike has.
+        for block_values in (4 * n_features, 1):
+            with monkeypatch.context() as patch:
+                patch.setattr(mark_reference, "_BLOCK_VALUES", block_values)
+                actual = reference.log_density(marks)
+            np.testing.assert_array_equal(actual, in_one_block)
+        np.testing.assert_array_equal(marks, before)
+
+
+@pytest.mark.parametrize("shape", [(4,), (3, 5), (0, 5), (2, 4, 1)])
+def test_log_density_rejects_marks_of_another_shape(shape):
+    reference = MarkReference(np.zeros(4), np.ones(4))
+    with pytest.raises(ValidationError, match="do not match a mark reference"):
+        reference.log_density(np.zeros(shape))
+
+
+def test_log_density_holds_a_block_of_marks_not_a_copy_of_them():
+    """Beyond a block it holds a few values per spike, fewer than 32 features.
+
+    The marks are int16, so that a float64 copy of them all would show.
+    """
+    marks = np.zeros((1 << 19, 32), dtype=np.int16)
+    reference = MarkReference(np.zeros(32), np.ones(32))
+    _, peak = traced_peak(lambda: reference.log_density(marks))
+    assert peak < marks.nbytes
 
 
 @pytest.mark.parametrize("bad", [np.nan, -1.0, np.inf])
