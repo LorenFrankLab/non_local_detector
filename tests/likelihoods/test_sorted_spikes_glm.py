@@ -37,7 +37,6 @@ from tests.conftest import (
     FLOAT64_ROUNDING,
     assert_finite_allclose,
     assert_within,
-    scaled,
 )
 from tests.likelihoods._sorted_spikes_helpers import (
     dot_general_precisions,
@@ -69,8 +68,10 @@ WARM_COLD_START_TOL = {"rtol": 1e-4, "atol": 1e-4}
 # A fit stopped at GLM_GRADIENT_TOL is within about 1.7e-4 nats of the
 # float64 optimum here (see the test's docstring).
 FLOAT64_OPTIMUM_LOG_RATE_ATOL = 3e-4
-# Log rates after a few Newton steps against float64 steps: far below what one
-# more or one less step changes in the two steepest cells (0.6 to 1.3).
+# Log rates after a few Newton steps against float64 steps. The solves amplify the
+# rounding of the float32 sums, so the bound of a sum is too tight: over 500 orders
+# of the rows, correct steps were up to 5.6e-4 off (JAX 0.6.2 to 0.12.1, CPU and
+# A100). A Hessian 0.1% too large moves them by at least 1.7e-3.
 STEP_LOG_RATE_ATOL = 1e-3
 # scipy's float64 BFGS is an independent optimizer: coefficients agree to its
 # stopping point, and the fit's objective is no worse than BFGS's.
@@ -527,7 +528,7 @@ def _assert_steps_of_damped_newton(
     problem, l2_penalty, n_steps, *, penalty_matrix=None, start=None
 ):
     """After ``n_steps`` the fit is ``_damped_newton64``'s, which is returned."""
-    design_matrix, spikes, weights = problem
+    design_matrix, spikes, _ = problem
     ridge = np.full(design_matrix.shape[1], l2_penalty)
     ridge[0] = 0.0
     expected = _damped_newton64(
@@ -550,18 +551,11 @@ def _assert_steps_of_damped_newton(
     np.testing.assert_allclose(
         fitted[silent], expected.coefficients[silent], **FLOAT32_ROUNDING
     )
-    # The float32 sums over the rows round the log rates each step gives.
-    # Measured: 1.3e-5.
-    log_rate = expected.coefficients[~silent] @ design_matrix.T
     np.testing.assert_allclose(
         fitted[~silent] @ design_matrix.T,
-        log_rate,
-        **scaled(
-            len(weights),
-            np.float32,
-            np.abs(log_rate).max(),
-            limit=STEP_LOG_RATE_ATOL,
-        ),
+        expected.coefficients[~silent] @ design_matrix.T,
+        rtol=0,
+        atol=STEP_LOG_RATE_ATOL,
     )
     return expected
 
