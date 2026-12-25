@@ -2057,6 +2057,25 @@ def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d
         np.testing.assert_allclose(electrode_counts, expected, **FLOAT64_ROUNDING)
 
 
+@pytest.mark.filterwarnings("ignore:Clusterless mark GLM.*no effective encoding")
+def test_silent_electrodes_compile_no_rate_map_solve(monkeypatch, track_1d):
+    """Without a spike on any electrode there is no rate map to fit, and on an
+    accelerator (forced on the CPU) none is made up for padding."""
+    monkeypatch.setattr(
+        clusterless_mark_glm, "_default_device_is_accelerator", lambda: True
+    )
+    sorted_spikes_glm._newton_solve.clear_cache()
+    encoding = fit_clusterless_mark_glm_encoding_model(
+        track_1d["time"],
+        track_1d["position"],
+        [times[:0] for times in track_1d["spike_times"]],
+        [features[:0] for features in track_1d["features"]],
+        track_1d["environment"],
+    )
+    assert sorted_spikes_glm._newton_solve._cache_size() == 0
+    assert all(rates is None for rates in encoding["log_rate_maps"])
+
+
 def test_fits_of_other_component_totals_share_the_compiled_solve(
     monkeypatch, track_1d, rate_maps_solved_to_optimum
 ):

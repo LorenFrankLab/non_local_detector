@@ -1360,7 +1360,7 @@ def fit_clusterless_mark_glm_encoding_model(
     )
     emission_design_info = prepared.emission_design_info
     cell_counts = event_counts(prepared.sample_cells, prepared.n_position_cells)
-    if _default_device_is_accelerator():
+    if n_maps and _default_device_is_accelerator():
         # A refit's mixtures can have another total number of components.
         # Maps without events, after the mixtures', bring it to one of a few
         # sizes, so the fits share the compiled solve; none is read below.
