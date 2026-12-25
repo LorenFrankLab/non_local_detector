@@ -190,12 +190,12 @@ __all__ = [
 
 # Spikes processed per block during EM E-steps to bound device workspace.
 _E_STEP_BLOCK = 4096
-# Most E-step blocks one iteration of the device-statistics E-step scores at
-# once (``_filled_chunk_loop``), and the most float64 elements (1 GiB) their
-# workspace may take: on a GPU one block's kernels are too small to fill it.
-# The speed does not grow steadily with the chunk (2 or 4 blocks can be
-# slower than 1), but 16 blocks were faster than 1 on every real session
-# measured.
+# Most E-step blocks one iteration of a batched E-step, training or validation,
+# scores at once on an accelerator (``_filled_chunk_loop``), and the most
+# float64 elements (1 GiB) their workspace may take: on a GPU one block's
+# kernels are too small to fill it. The training E-step's speed does not grow
+# steadily with the chunk (2 or 4 blocks can be slower than 1), but 16 blocks
+# were faster than 1 on every real session measured.
 _E_STEP_CHUNK = 16
 _E_STEP_CHUNK_ELEMENTS = 1 << 27
 # Most spikes per block of the device kernels that take one electrode at a
@@ -1127,10 +1127,16 @@ def _initialize_probe_mixture(
         bg_mean = np.zeros(n_channels, dtype=np.float64)
         if not (c_loc == n_channels and np.all(sup_mask)):
             bg_mean = y[0].copy()
+        basis = np.zeros((1, c_loc, rank), dtype=np.float64)
+        if rank == c_loc:
+            # Every direction of the support, with the noise's variance: the
+            # covariance of an empty basis, in the full-rank form that the
+            # other electrodes' mixtures have, so their batch is scored in it.
+            basis[0] = np.eye(c_loc) * sup_mask[0]
         return ProbeMarkMixture(
             weights=np.ones(1, dtype=np.float64),
             means=means,
-            basis=np.zeros((1, c_loc, rank), dtype=np.float64),
+            basis=basis,
             basis_variances=np.ones((1, rank), dtype=np.float64),
             support_indices=sup_idx,
             support_mask=sup_mask,
@@ -1896,16 +1902,9 @@ def _full_rank_log_density(
     return projection.log_norm[None, :] - jnp.asarray(0.5, dtype=features.dtype) * d2
 
 
-@partial(jax.jit, static_argnames=("all_full_support", "tail_df"))
+@jax.jit
 def _e_step_block(
-    features: jax.Array,
-    means: jax.Array,
-    basis: jax.Array,
-    basis_variances: jax.Array,
-    support_indices: jax.Array,
-    support_mask: jax.Array,
-    noise_variance: jax.Array,
-    background_mean: jax.Array,
+    log_density: jax.Array,
     is_component: jax.Array,
     log_rates_left: jax.Array,
     log_rates_right: jax.Array,
@@ -1913,11 +1912,6 @@ def _e_step_block(
     right_share: jax.Array,
     log_det_whitener: jax.Array,
     log_background: jax.Array,
-    *,
-    all_full_support: bool,
-    full_rank: _FullRankProjection | None = None,
-    tail_df: float | None = None,
-    is_channel: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Split-position responsibilities and weighted spike log-likelihood for one block.
 
@@ -1925,33 +1919,14 @@ def _e_step_block(
     ``sum_k lambda_k(x) g_k(m)`` plus its background intensity ``beta q(m)``
     (``log_background``), so the responsibilities of the components sum to the
     signal's share and a spike no component explains goes to the background.
+    ``log_density``, float32 of shape (n_spikes, n_components), is ``log g_k``
+    without ``log_det_whitener``, in whichever form the caller takes it.
     A signal intensity that is not finite (a density that overflowed float32)
     counts as no signal. Returns the number of positive-share spikes whose
     total intensity is still not finite, for the caller to refuse.
-    With ``full_rank`` (components without heavy tails whose orthonormal
-    bases span their supports) the densities are ``_full_rank_log_density``'s.
-    ``is_channel`` is ``_woodbury_log_density``'s.
     """
-    dtype = features.dtype
-    if full_rank is not None:
-        log_dens = _full_rank_log_density(features, full_rank)
-    else:
-        log_dens = _woodbury_log_density(
-            features,
-            means,
-            basis,
-            basis_variances,
-            support_indices,
-            support_mask,
-            noise_variance,
-            background_mean,
-            is_component,
-            log_det_whitener=0.0,
-            all_full_support=all_full_support,
-            tail_df=tail_df,
-            is_channel=is_channel,
-        )
-    log_dens = log_dens + log_det_whitener.astype(dtype)
+    dtype = log_density.dtype
+    log_dens = log_density + log_det_whitener.astype(dtype)
     log_dens = jnp.where(
         is_component[None, :] & jnp.isfinite(log_dens),
         log_dens,
@@ -2012,7 +1987,7 @@ class _SpikeBatch(NamedTuple):
     # (n_blocks, block, n_channels) noise-whitened, 0 on the padding
     # channels of an electrode with fewer than the batch: float32, or
     # float64 where the E-step takes the M-step's sums of them (it scores
-    # their float32 roundings)
+    # their float32 roundings, but for ``_pair_density``)
     marks: jax.Array
     cells_left: jax.Array  # (n_blocks, block) int32 position cell
     cells_right: jax.Array
@@ -2115,8 +2090,7 @@ def _spike_batch(
         electrodes.
     marks_dtype : dtype, optional
         float32 (default), or float64, inside ``_float64_context()``, for a
-        batch the M-step's sums are taken of; the E-step scores its float32
-        roundings either way.
+        batch the M-step's sums are taken of (see ``_SpikeBatch.marks``).
 
     Returns
     -------
@@ -2170,7 +2144,8 @@ def _spike_batch(
 class _BatchParameters(NamedTuple):
     """Mark mixtures of a batch's electrodes, stacked on the device in float64.
 
-    The E-step scores spikes with their float32 roundings; the M-step writes
+    The E-step scores spikes with their float32 roundings (``_pair_density``
+    takes them as they are); the M-step writes
     the float64 values the host M-step would hold. Mixtures with fewer
     components than the batch's ``n_components`` end in padding components
     (``is_component`` False) with a mean of 0 and the identity covariance,
@@ -2376,7 +2351,7 @@ class _ScoringTerms(NamedTuple):
     parameters: _BatchParameters  # float32 roundings
     log_rates: jax.Array  # (n_electrodes, n_cells, n_components) float32
     # Stacked _full_rank_projection of each electrode, or None when the
-    # batch's mixtures cannot use the full-rank densities.
+    # blocks are not scored by them.
     projections: _FullRankProjection | None
 
 
@@ -2401,8 +2376,8 @@ def _scoring_terms(
     all_full_support : bool
         Whether every component spans every channel.
     full_rank : bool
-        Whether to compute the terms of ``_full_rank_log_density``: some
-        electrode's spikes are scored by it (``_electrode_e_step``).
+        Whether to compute the terms of ``_full_rank_log_density``, which
+        then scores every block.
 
     Returns
     -------
@@ -2442,30 +2417,30 @@ def _scoring_terms(
     return _ScoringTerms(single, log_rates, projections)
 
 
-def _score_block(
+def _spike_block_log_density(
     spikes: _SpikeBatch,
     terms: _ScoringTerms,
     index: jax.Array,
     electrode: jax.Array | int,
     *,
     all_full_support: bool,
-    full_rank: bool,
     tail_df: float | None,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """``_e_step_block`` on block ``index`` of a batch, scored by ``electrode``'s mixture.
+) -> jax.Array:
+    """Component log densities of block ``index``'s spikes under ``electrode``'s mixture.
 
-    With ``full_rank``, by the full-rank densities (``terms.projections``).
+    By the full-rank densities where the batch has their terms
+    (``terms.projections``), by the Woodbury densities otherwise; without
+    ``log_det_whitener``.
     """
+    # The float32 roundings of float64 marks (a device-statistics batch's).
+    features = spikes.marks[index].astype(jnp.float32)
+    if terms.projections is not None:
+        return _full_rank_log_density(
+            features, jax.tree.map(lambda values: values[electrode], terms.projections)
+        )
     p = jax.tree.map(lambda values: values[electrode], terms.parameters)
-    log_rates = terms.log_rates[electrode]
-    projection = (
-        jax.tree.map(lambda values: values[electrode], terms.projections)
-        if full_rank
-        else None
-    )
-    out: tuple[jax.Array, jax.Array, jax.Array, jax.Array] = _e_step_block(
-        # The float32 roundings of float64 marks (a device-statistics batch's).
-        spikes.marks[index].astype(jnp.float32),
+    return _woodbury_log_density(
+        features,
         p.means,
         p.basis,
         p.basis_variances,
@@ -2474,16 +2449,31 @@ def _score_block(
         p.noise_variance,
         p.background_mean,
         p.is_component,
+        log_det_whitener=0.0,
+        all_full_support=all_full_support,
+        tail_df=tail_df,
+        is_channel=p.is_channel,
+    )
+
+
+def _score_block(
+    spikes: _SpikeBatch,
+    terms: _ScoringTerms,
+    index: jax.Array,
+    electrode: jax.Array | int,
+    log_density: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``_e_step_block`` on block ``index`` of a batch, given its log densities."""
+    log_rates = terms.log_rates[electrode]
+    out: tuple[jax.Array, jax.Array, jax.Array, jax.Array] = _e_step_block(
+        log_density,
+        terms.parameters.is_component[electrode],
         log_rates[spikes.cells_left[index]],
         log_rates[spikes.cells_right[index]],
         spikes.left_share[index],
         spikes.right_share[index],
-        p.log_det_whitener,
+        terms.parameters.log_det_whitener[electrode],
         spikes.log_background[index],
-        all_full_support=all_full_support,
-        full_rank=projection,
-        tail_df=tail_df,
-        is_channel=p.is_channel,
     )
     return out
 
@@ -2653,16 +2643,18 @@ def _batch_log_rates(cell_rates: jax.Array, columns: jax.Array) -> jax.Array:
     return jnp.log(jnp.transpose(cell_rates[:, columns], (1, 0, 2)))
 
 
-@partial(jax.jit, static_argnames=("all_full_support", "full_rank_eligible", "tail_df"))
+@partial(
+    jax.jit, static_argnames=("all_full_support", "full_rank", "tail_df", "most_blocks")
+)
 def _e_step_batch(
     spikes: _SpikeBatch,
     parameters: _BatchParameters,
     log_rates: jax.Array,
-    full_rank_scoring: jax.Array | np.ndarray,
     *,
     all_full_support: bool,
-    full_rank_eligible: bool,
+    full_rank: bool,
     tail_df: float | None,
+    most_blocks: int,
 ) -> tuple[jax.Array, jax.Array]:
     """Log likelihoods of every block of a batch, in one compiled call.
 
@@ -2677,17 +2669,17 @@ def _e_step_batch(
         float64 mixtures.
     log_rates : jax.Array, shape (n_electrodes, n_cells, n_components)
         From ``_batch_log_rates``.
-    full_rank_scoring : jax.Array or np.ndarray, shape (n_electrodes,)
-        bool, per electrode, ``full_rank`` of ``_electrode_e_step``: each
-        block picks its electrode's density form on the device.
     all_full_support : bool
         As in ``_electrode_e_step``.
-    full_rank_eligible : bool
-        Whether the mixtures can use the full-rank densities
-        (``_full_rank_on_supports``); if not, only the Woodbury form is
-        compiled.
+    full_rank : bool
+        Whether every block is scored by ``_full_rank_log_density``, which
+        needs every electrode's bases to span its supports orthonormally; by
+        the Woodbury densities otherwise.
     tail_df : float or None
         As in ``_electrode_e_step``.
+    most_blocks : int
+        Most blocks to score at once (``_filled_chunk_loop``), as far as
+        their workspace fits in ``_E_STEP_CHUNK_ELEMENTS``.
 
     Returns
     -------
@@ -2700,39 +2692,55 @@ def _e_step_batch(
         parameters,
         log_rates,
         all_full_support=all_full_support,
-        full_rank=full_rank_eligible,
+        full_rank=full_rank,
     )
+    n_blocks = spikes.marks.shape[0]
 
-    def one_block(index: jax.Array) -> tuple[jax.Array, jax.Array]:
+    def compute(index: jax.Array) -> tuple[Any, tuple[()]]:
         electrode = spikes.block_electrode[index]
-
-        def score(*, use_projection: bool) -> tuple[jax.Array, jax.Array]:
-            _, _, log_likelihood, n_unscorable = _score_block(
-                spikes,
-                terms,
-                index,
-                electrode,
-                all_full_support=all_full_support,
-                full_rank=use_projection,
-                tail_df=tail_df,
-            )
-            return log_likelihood, n_unscorable
-
-        if not full_rank_eligible:
-            return score(use_projection=False)
-        return cast(
-            tuple[jax.Array, jax.Array],
-            jax.lax.cond(
-                full_rank_scoring[electrode],
-                lambda: score(use_projection=True),
-                lambda: score(use_projection=False),
-            ),
+        log_density = _spike_block_log_density(
+            spikes,
+            terms,
+            index,
+            electrode,
+            all_full_support=all_full_support,
+            tail_df=tail_df,
         )
+        _, _, log_likelihood, n_unscorable = _score_block(
+            spikes, terms, index, electrode, log_density
+        )
+        return (log_likelihood, n_unscorable), ()
 
-    return cast(
-        tuple[jax.Array, jax.Array],
-        _filled_block_loop(one_block, spikes.marks.shape[0], spikes.n_filled),
+    outputs, _ = _filled_chunk_loop(
+        compute,
+        lambda nothing, _values, _index: nothing,
+        n_blocks,
+        spikes.n_filled,
+        (),
+        _blocks_at_once(min(most_blocks, n_blocks), _scoring_workspace(spikes, terms)),
     )
+    return cast(tuple[jax.Array, jax.Array], outputs)
+
+
+def _scoring_workspace(spikes: _SpikeBatch, terms: _ScoringTerms) -> int:
+    """float64 elements that ``_spike_block_log_density`` takes for one block.
+
+    Every spike's float32 projections on each component's basis columns (by
+    the Woodbury densities, on its support slots too), and its marks.
+    """
+    block, n_channels = spikes.marks.shape[1:]
+    n_components, local_width, rank = terms.parameters.basis.shape[1:]
+    width = rank if terms.projections is not None else local_width + rank
+    return -(-block * (n_components * width + 2 * n_channels) // 2)
+
+
+def _blocks_at_once(most: int, workspace: int) -> int:
+    """Blocks, a power of two up to ``most``, whose workspaces fit together; at least 1.
+
+    A batch's blocks are a multiple of ``_E_STEP_CHUNK`` or a power of two, so
+    the result divides them.
+    """
+    return power_of_two_below(min(most, _E_STEP_CHUNK_ELEMENTS // workspace))
 
 
 @jax.jit
@@ -2824,6 +2832,78 @@ def _weighted_full_support_moments(
     covariances[:, upper_col, upper_row] = upper
     means = np.where(has_mass[:, None], pivot[None, :] + shift, 0.0)
     return means, covariances
+
+
+class _PairDensity(NamedTuple):
+    """Component log densities as linear functions of a mark's channel-pair products.
+
+    For components of full rank on every channel: with ``x`` a mark less its
+    electrode's pivot, the log density is ``constant + x . linear + sum over
+    channel pairs c <= d of x_c x_d quadratic_cd``.
+    """
+
+    # (n_electrodes, n_channels + n_pairs, n_components): linear, then quadratic
+    weights: jax.Array
+    constant: jax.Array  # (n_electrodes, n_components)
+
+
+def _pair_density(
+    parameters: _BatchParameters, pivot: jax.Array, row: np.ndarray, column: np.ndarray
+) -> _PairDensity:
+    """``_PairDensity`` of a batch's components, whose bases are orthonormal.
+
+    In float64: the terms cancel down to the squared distance from each
+    component's mean, which leaves an error of about float64 epsilon times the
+    squared distance of the mean from the pivot over the component's smallest
+    variance. In simulated fits with a cluster 1e7 of its narrowest standard
+    deviations from the pivot the error did not matter; at 1e9 it could lose the
+    cluster. The farthest spikes of five recordings are 130 to 7,700 of the
+    narrowest component's away.
+
+    Parameters
+    ----------
+    parameters : _BatchParameters
+        float64 mixtures whose components span every channel.
+    pivot : jax.Array, shape (n_electrodes, n_channels)
+        float64 centring point of each electrode's marks.
+    row, column : np.ndarray, shape (n_pairs,)
+        The channel pairs, ``row <= column``.
+
+    Returns
+    -------
+    density : _PairDensity
+        Without ``log_det_whitener``.
+    """
+    highest = jax.lax.Precision.HIGHEST
+    n_channels = pivot.shape[1]
+    # In channel order: a full support's slots are a permutation of the
+    # channels, and the padding ones hold zeros.
+    slots = jnp.argsort(parameters.support_indices, axis=2)
+    means = jnp.take_along_axis(parameters.means, slots, axis=2)
+    basis = jnp.take_along_axis(parameters.basis, slots[..., None], axis=2)
+    root = basis / jnp.sqrt(
+        parameters.noise_variance[:, None, :, None]
+        * parameters.basis_variances[:, :, None, :]
+    )
+    inverse_covariance = jnp.einsum("ekcr,ekdr->ekcd", root, root, precision=highest)
+    offset = means - pivot[:, None, :]
+    linear = jnp.einsum("ekcd,ekd->ekc", inverse_covariance, offset, precision=highest)
+    # Each pair off the diagonal stands for two entries.
+    quadratic = (
+        -np.where(row == column, 0.5, 1.0) * inverse_covariance[..., row, column]
+    )
+    log_norm = jax.vmap(
+        lambda channels: _channel_log_norm(n_channels, channels, pivot.dtype)
+    )(parameters.is_channel) - 0.5 * jnp.sum(jnp.log(parameters.noise_variance), axis=1)
+    return _PairDensity(
+        weights=jnp.swapaxes(jnp.concatenate([linear, quadratic], axis=2), 1, 2),
+        constant=log_norm[:, None]
+        - 0.5
+        * (
+            jnp.sum(jnp.log(parameters.basis_variances), axis=2)
+            + jnp.sum(linear * offset, axis=2)
+        ),
+    )
 
 
 def _one_pass_scatter_fits(n_channels: int, n_components: int) -> bool:
@@ -3791,8 +3871,8 @@ def _device_statistics_batch(
     (``_E_STEP_CHUNK``) and to 16 times a quarter-octave count from there,
     which every chunk of up to 16 blocks divides; the E-step scores a whole
     chunk, so one block padded to 16 would take 16 blocks' workspace. The
-    batch holds the float64 marks of the M-step's sums, whose float32
-    roundings the E-step scores: it holds no float32 copy.
+    batch holds the float64 marks of the M-step's sums and no float32 copy:
+    the E-step rounds them where it scores in float32.
 
     Parameters
     ----------
@@ -3979,10 +4059,11 @@ def _batch_e_step_statistics(
     once, about the electrode's median mark (``_SpikeBatch.pivot``), where
     ``_one_pass_scatter_fits``'s conservative threshold holds (it takes the
     pairs only well inside where they need no more memory than the
-    products on each component's support); the others take the products on
-    their supports about their current means, which the new means differ
-    from by EM's last step, with each block's spikes split into parts
-    whose products are summed after (``_SCATTER_SPLITS``).
+    products on each component's support). Those of full rank are scored by
+    the same products (``_pair_density``). Other components take the
+    products on their supports about their current means, which the new
+    means differ from by EM's last step, with each block's spikes split into
+    parts whose products are summed after (``_SCATTER_SPLITS``).
 
     Parameters
     ----------
@@ -4000,9 +4081,9 @@ def _batch_e_step_statistics(
         Whether every component spans every channel.
     full_rank : bool
         Whether every block is scored by the full-rank densities
-        (``_full_rank_log_density``), which need every electrode's bases to
-        span its supports orthonormally; by the Woodbury densities
-        otherwise.
+        (``_full_rank_log_density``, or ``_pair_density`` with the channel
+        pairs), which need every electrode's bases to span its supports
+        orthonormally; by the Woodbury densities otherwise.
 
     Returns
     -------
@@ -4024,13 +4105,6 @@ def _batch_e_step_statistics(
     dtype = jnp.float64
     highest = jax.lax.Precision.HIGHEST
     tiny = jnp.asarray(1e-300, dtype)
-    terms = _scoring_terms(
-        spikes,
-        parameters,
-        log_rates,
-        all_full_support=all_full_support,
-        full_rank=full_rank,
-    )
     n_electrodes, n_cells, n_components = log_rates.shape
     n_blocks, block, n_channels = spikes.marks.shape
     support = parameters.support_indices
@@ -4049,33 +4123,53 @@ def _batch_e_step_statistics(
     row, column = np.triu_indices(n_channels)
     pair = np.zeros((n_channels, n_channels), dtype=np.int32)
     pair[row, column] = pair[column, row] = np.arange(len(row))
+    # The densities of full-rank components are one more product with the
+    # channel pairs, instead of a projection on every basis column.
+    density = (
+        _pair_density(parameters, centre, row, column)
+        if one_pass and full_rank
+        else None
+    )
+    terms = _scoring_terms(
+        spikes,
+        parameters,
+        log_rates,
+        all_full_support=all_full_support,
+        full_rank=full_rank and density is None,
+    )
 
     def compute(index: jax.Array) -> tuple[Any, Any]:
         electrode = spikes.block_electrode[index]
+        marks = spikes.marks[index]
+        if one_pass:
+            # The deviations from the pivot and their channel-pair products.
+            centered = marks - centre[electrode][None, :]
+            products = jnp.concatenate(
+                [centered, centered[:, row] * centered[:, column]], axis=1
+            )
+        if density is not None:
+            log_density = (
+                density.constant[electrode]
+                + jnp.matmul(products, density.weights[electrode], precision=highest)
+            ).astype(jnp.float32)
+        else:
+            log_density = _spike_block_log_density(
+                spikes,
+                terms,
+                index,
+                electrode,
+                all_full_support=all_full_support,
+                tail_df=None,
+            )
         resp_left, resp_right, log_likelihood, n_unscorable = _score_block(
-            spikes,
-            terms,
-            index,
-            electrode,
-            all_full_support=all_full_support,
-            full_rank=full_rank,
-            tail_df=None,
+            spikes, terms, index, electrode, log_density
         )
         gamma = layout.share_left[index][:, None] * resp_left.astype(dtype) + (
             layout.share_right[index][:, None] * resp_right.astype(dtype)
         )
-        marks = spikes.marks[index]
         if one_pass:
-            # The weighted deviations from the pivot and their channel-pair
-            # products; the mark sums follow from the deviations' sums.
-            centered = marks - centre[electrode][None, :]
-            scatter: Any = jnp.matmul(
-                gamma.T,
-                jnp.concatenate(
-                    [centered, centered[:, row] * centered[:, column]], axis=1
-                ),
-                precision=highest,
-            )
+            # The mark sums follow from the deviations' sums.
+            scatter: Any = jnp.matmul(gamma.T, products, precision=highest)
         else:
             on_support = mask[electrode][None]
             dev = (marks[:, support[electrode]] - centre[electrode][None]) * on_support
@@ -4126,28 +4220,21 @@ def _batch_e_step_statistics(
             ),
         )
 
-    # Float64 elements of one block's workspace, the larger of its scoring
-    # (float32 projections of every spike on each component's basis
-    # columns, and the marks) and its statistics (the weighted
-    # responsibilities and either the deviations and channel-pair products,
+    # Float64 elements of one block's workspace: its statistics' (the
+    # (2 block, K) cell-run entries and their sums, which outgrow the weighted
+    # responsibilities, and either the deviations and channel-pair products,
     # with the matrix holding both, or three (block, K, c_loc) deviation
-    # arrays and the parts' scatter products). A chunk of blocks takes as
-    # many workspaces; the batch's blocks are a multiple of 16 or a power of
-    # two, so a power of two up to 16 divides them.
-    local_width, rank = parameters.basis.shape[2:]
-    width = rank if full_rank else local_width + rank
-    workspace = max(
-        -(-block * (n_components * width + 2 * n_channels) // 2),
-        block * n_components
-        + (
-            2 * block * (n_channels + len(row))
-            if one_pass
-            else 3 * block * n_components * c_loc + splits * n_components * c_loc**2
-        ),
+    # arrays and the parts' scatter products), or its scoring's where larger
+    # (the channel-pair densities take only the products). A chunk of blocks
+    # takes as many workspaces.
+    workspace = 4 * block * n_components + (
+        2 * block * (n_channels + len(row))
+        if one_pass
+        else 3 * block * n_components * c_loc + splits * n_components * c_loc**2
     )
-    chunk = power_of_two_below(
-        min(_E_STEP_CHUNK, n_blocks, _E_STEP_CHUNK_ELEMENTS // workspace)
-    )
+    if density is None:
+        workspace = max(workspace, _scoring_workspace(spikes, terms))
+    chunk = _blocks_at_once(min(_E_STEP_CHUNK, n_blocks), workspace)
     (log_likelihood, n_unscorable), (counts, mass, scatter) = _filled_chunk_loop(
         compute,
         add,
@@ -4335,15 +4422,15 @@ def _electrode_e_step(
     )
 
     def score(index: jax.Array) -> tuple[jax.Array, ...]:
-        return _score_block(
+        log_density = _spike_block_log_density(
             spikes,
             terms,
             index,
             0,
             all_full_support=all_full_support,
-            full_rank=full_rank,
             tail_df=tail_df,
         )
+        return _score_block(spikes, terms, index, 0, log_density)
 
     resp_left, resp_right, log_likelihood, n_unscorable = _filled_block_loop(
         score, spikes.marks.shape[0], spikes.n_filled
@@ -4479,8 +4566,7 @@ class _ElectrodeBatch(NamedTuple):
     n_channels: int
     # (n_electrodes, n_components) int32 rate map of each component, 0 for
     # padding components; n_components is the batch's padded count, with the
-    # M-step's statistics on the device the most of any run's batch of its
-    # signature
+    # M-step's statistics on the device that of ``_EMRun.batch_shapes``
     columns: jax.Array
     all_full_support: bool
     # Whether the mixtures can be scored by the full-rank densities
@@ -4502,9 +4588,9 @@ class _DeviceMixtures(NamedTuple):
     # those of a ``full_rank_eligible`` batch whose bases span the supports
     # with orthonormal columns (the others by the Woodbury densities). The
     # E-step's density forms are chosen from these host flags when it is
-    # traced; the batched training E-step (``_batch_e_step_statistics``)
-    # takes the full-rank densities only where every electrode of its batch
-    # does.
+    # traced; the batched E-steps (``_batch_e_step_statistics``,
+    # ``_e_step_batch``) take the full-rank densities only where every
+    # electrode of the batch does.
     full_rank_scoring: list[tuple[bool, ...]]
     # The component masses of the device M-step that produced the mixtures;
     # None for mixtures uploaded from the host.
@@ -4752,8 +4838,8 @@ class _EMRun:
         # shared by the runs on an accelerator (``_fit_initial_mixtures``)
         self.training_blocks: int
         # Shape of each batch signature's training E-step call with the
-        # M-step's statistics on the device (``device_batch_signature``), the
-        # runs' most, so the runs share its compile (``_shared_batch_shapes``)
+        # M-step's statistics on the device (``device_batch_signature``), which
+        # the runs share, and so its compile (``_shared_batch_shapes``)
         self.batch_shapes: dict[tuple[Any, ...], _BatchShape]
         self._tile_kwargs = tile_kwargs
         self._init_kwargs = init_kwargs
@@ -5005,8 +5091,8 @@ class _EMRun:
             )
             groups.setdefault(signature, []).append(fit_idx)
         # Each batch's marks and parameters have its shape's channels and
-        # components: with the statistics on the device the runs' most, which
-        # a run may not fit (an inner-validation run), else the batch's own.
+        # components: with the statistics on the device those the runs share,
+        # which a run's own fits may not reach, else the batch's own.
         shapes = {
             signature: self.batch_shapes[signature]
             if self._device_statistics
@@ -5379,11 +5465,16 @@ class _EMRun:
                     batch.validation[0],
                     batch_parameters,
                     _batch_log_rates(val_rates, batch.columns),
-                    # Each block picks its electrode's form on the device.
-                    np.array(full_rank),
                     all_full_support=batch.all_full_support,
-                    full_rank_eligible=batch.full_rank_eligible,
+                    full_rank=all(full_rank),
                     tail_df=batch.tail_df,
+                    # On a CPU chunks are no faster, nor on a GPU with heavy
+                    # tails, whose chunks take longer to compile.
+                    most_blocks=(
+                        _E_STEP_CHUNK
+                        if batch.tail_df is None and _default_device_is_accelerator()
+                        else 1
+                    ),
                 )
                 for batch, batch_parameters, full_rank in zip(
                     self.batches,
@@ -5854,19 +5945,22 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
 class _BatchShape(NamedTuple):
     """Sizes of a batch's device-statistics E-step call, which the runs share."""
 
-    n_electrodes: int
+    n_electrodes: int  # with any padding ones (``_shared_batch_shapes``)
     n_blocks: int  # filled E-step blocks of ``block`` rows
     block: int  # rows per E-step block
     n_channels: int
     n_components: int  # padded (``padded_tile_count``)
 
 
-def _batch_shape(run_fits: Sequence[Sequence[_InitialFit]]) -> _BatchShape:
-    """Return the smallest shape that holds each run's batch of its ``run_fits``.
+def _batch_shape(
+    run_fits: Sequence[Sequence[_InitialFit]], least_components: int = 1
+) -> _BatchShape:
+    """Return a shape that holds each run's batch of its ``run_fits``.
 
     Its blocks take the rows of the runs' largest electrode, and its block
-    count is of those rows; its channels and padded component count are the
-    most of any of the fits, each taken on its own.
+    count is of those rows; its channels and component count are the most of
+    any of the fits, each taken on its own. The components (at least
+    ``least_components``) are padded (``padded_tile_count``).
     """
     fits = [fit for run in run_fits for fit in run]
     spikes = [[len(fit.marks_whitened) for fit in run] for run in run_fits]
@@ -5876,12 +5970,14 @@ def _batch_shape(run_fits: Sequence[Sequence[_InitialFit]]) -> _BatchShape:
         n_blocks=max(sum(_batch_layout(n, block).n_blocks) for n in spikes),
         block=block,
         n_channels=max(fit.mixture.n_channels for fit in fits),
-        n_components=padded_tile_count(max(fit.mixture.n_components for fit in fits)),
+        n_components=padded_tile_count(
+            max(least_components, *(fit.mixture.n_components for fit in fits))
+        ),
     )
 
 
 def _shared_batch_shapes(runs: list[_EMRun]) -> dict[tuple[Any, ...], _BatchShape]:
-    """Return the shape of each signature's device-statistics batch, the runs' most.
+    """Return the shape of each signature's device-statistics batch, for every run.
 
     A batch takes every component count of its signature only while its
     float64 position-cell counts, (electrodes, cells, components) at the
@@ -5890,34 +5986,45 @@ def _shared_batch_shapes(runs: list[_EMRun]) -> dict[tuple[Any, ...], _BatchShap
     every electrode of its batch to them, and the E-step holds a few arrays
     of that size. Only then is its signature without component counts a
     key; past it the signature's batches split by padded component count,
-    as on the host route. The requested count, the position cells and the
-    electrodes do not change between folds, so neither does the choice,
-    unless tiles fit more than requested: then the largest fitted count,
-    which can change, decides it.
+    as on the host route. The electrodes are then padded too
+    (``padded_tile_count``) where the padded counts stay within the budget,
+    so fits of 9 and 10 electrodes share the compiled training E-step;
+    padding never splits a batch. The choice can change between folds
+    only near the budget: with the electrodes that have spikes, or, where tiles
+    fit more than requested, with the largest fitted count. A batch of every
+    count takes at least the requested one, whatever its fits kept.
     """
+    n_cells = max(run.prepared.n_position_cells for run in runs)
+    requested = max(run._init_kwargs["n_mark_components"] for run in runs)
 
-    def shapes(*, by_components: bool) -> dict[tuple[Any, ...], _BatchShape]:
+    def grouped(
+        *, by_components: bool
+    ) -> dict[tuple[Any, ...], list[list[_InitialFit]]]:
         fits: dict[tuple[Any, ...], list[list[_InitialFit]]] = {}
         for index, run in enumerate(runs):
             for fit in run.initial:
                 signature = _batch_signature(fit.mixture, by_components=by_components)
                 fits.setdefault(signature, [[] for _ in runs])[index].append(fit)
-        return {
-            signature: _batch_shape(run_fits) for signature, run_fits in fits.items()
-        }
+        return fits
 
-    n_cells = max(run.prepared.n_position_cells for run in runs)
-    requested = max(run._init_kwargs["n_mark_components"] for run in runs)
+    def counts_fit(shape: _BatchShape) -> bool:
+        n_counts = shape.n_electrodes * n_cells * shape.n_components
+        return n_counts * np.dtype(np.float64).itemsize <= _CELL_ARRAY_BYTES
+
+    def padded(shape: _BatchShape) -> _BatchShape:
+        wider = shape._replace(n_electrodes=padded_tile_count(shape.n_electrodes))
+        return wider if counts_fit(wider) else shape
+
+    split = {
+        signature: _batch_shape(run_fits)
+        for signature, run_fits in grouped(by_components=True).items()
+    }
     joined = {
         signature: shape
-        for signature, shape in shapes(by_components=False).items()
-        if shape.n_electrodes
-        * n_cells
-        * padded_tile_count(max(requested, shape.n_components))
-        * np.dtype(np.float64).itemsize
-        <= _CELL_ARRAY_BYTES
+        for signature, run_fits in grouped(by_components=False).items()
+        if counts_fit(shape := _batch_shape(run_fits, requested))
     }
-    return shapes(by_components=True) | joined
+    return {signature: padded(shape) for signature, shape in (split | joined).items()}
 
 
 def _choose_em_iterations(
