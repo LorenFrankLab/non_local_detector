@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Probe mixture: faster EM on an accelerator
+
+- **Changed:** the inner-validation E-step scores up to 16 blocks of 4,096 spikes at once on an accelerator, as the training E-step does, instead of one at a time. Like it, it now scores a whole batch of electrodes by one density form, so only that form is compiled. An electrode with a single training spike starts in the same form as the others, which spares its batch a second compile.
+
 ### Clusterless decoding: the background mark density is computed in blocks
 
 - **Changed:** `MarkReference.log_density`, the background density `q(mark)` of every clusterless likelihood and the No-Spike state, works through the marks in blocks of about a million values instead of in temporary arrays the size of all the marks. Results are bit-identical, except that float64 marks broadcast along spikes (`np.broadcast_to`) can differ by float64 rounding. On the host, 500,000 spikes take about 91 ms instead of 198 ms on 32 channels and 26 ms instead of 30 ms on 4, and one electrode of 572,282 spikes on 32 channels takes 21 MB of working memory instead of 440 MB. While another thread of the process keeps running Python code it is slower than before (400,000 spikes on 32 channels: 0.7 s instead of 0.25 s).

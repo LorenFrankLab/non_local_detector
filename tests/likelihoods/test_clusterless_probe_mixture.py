@@ -1277,10 +1277,10 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 spikes,
                 parameters,
                 _batch_log_rates(rates, columns),
-                jnp.asarray(orthonormal),
                 all_full_support=True,
-                full_rank_eligible=True,
+                full_rank=False,
                 tail_df=None,
+                most_blocks=1,
             )
         )
         electrode_parameters, electrode_log_rates = _electrode_inputs(
@@ -3572,6 +3572,72 @@ def test_batched_e_step_padding_electrodes_and_blocks_change_nothing(
         np.testing.assert_array_equal(got[3:], 0.0)
 
 
+def test_validation_blocks_scored_together_give_each_blocks_log_likelihood(chunks):
+    """A GPU's validation E-step scores up to 16 blocks at once, a CPU's one: the
+    log likelihoods agree to float32 rounding, and the empty blocks that pad
+    the batch have none."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    n_cells = 7
+    electrodes, mixtures = _batch_electrodes(
+        np.random.default_rng(9), (300, 700, 1100), n_cells
+    )
+    spikes, layout = cpm._spike_batch(electrodes, 6, block=128)
+    *_, parameters, log_rates, _ = _statistics_batch(
+        electrodes, mixtures, n_components=4, n_cells=n_cells
+    )
+    with _float64_context():
+        outputs = [
+            jax.device_get(
+                cpm._e_step_batch(
+                    spikes,
+                    parameters,
+                    log_rates,
+                    all_full_support=True,
+                    full_rank=False,
+                    tail_df=None,
+                    most_blocks=most_blocks,
+                )
+            )
+            for most_blocks in (16, 1)
+        ]
+    assert chunks == [16, 1]
+    (together, unscorable), (apart, _) = outputs
+    assert together.shape == (32,)
+    assert sum(layout.n_blocks) == 18
+    assert not unscorable.any()
+    np.testing.assert_array_equal(together[18:], 0.0)
+    assert np.all(together[:18] != 0.0)
+    np.testing.assert_allclose(together, apart, **FLOAT32_RELATIVE)
+
+
+def test_single_spike_electrode_keeps_its_batch_in_the_full_rank_form(
+    monkeypatch, em_runs
+):
+    """An electrode of one training spike starts from the noise covariance about
+    it, as a full-rank mixture like the others', so that every E-step of its
+    batch takes the full-rank densities: a start in the other form would be
+    compiled for its first E-step alone."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    forms = []
+    e_step = cpm._batch_e_step_statistics
+
+    def recorded(*args, **kwargs):
+        forms.append(kwargs["full_rank"])
+        return e_step(*args, **kwargs)
+
+    monkeypatch.setattr(cpm, "_batch_e_step_statistics", recorded)
+    _fit_full_support_electrodes(
+        (4, 4), measured_noise=True, covariance_rank=None, spike_counts=(None, 1)
+    )
+    assert [len(batch.fit_indices) for batch in em_runs[-1].batches] == [2]
+    assert forms
+    assert all(forms)
+
+
 @pytest.mark.parametrize("rate", [np.inf, np.nan])
 def test_batched_e_step_rows_of_no_share_add_nothing_whatever_their_rate(rate):
     """A row whose signal is not finite gets no responsibility, so a row of an E-step
@@ -3623,10 +3689,10 @@ def test_batched_e_step_ignores_the_rates_of_padding_components(rate):
                 spikes,
                 parameters,
                 log_rates,
-                np.zeros(len(mixtures), dtype=bool),
                 all_full_support=all(m.all_full_support for m in mixtures),
-                full_rank_eligible=False,
+                full_rank=False,
                 tail_df=None,
+                most_blocks=16,
             )
         return (
             *_batch_statistics(spikes, count_layout, parameters, log_rates, mixtures),
@@ -4599,10 +4665,10 @@ def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
                 validation,
                 parameters,
                 _batch_log_rates(rates, columns),
-                np.array([False, False]),
                 all_full_support=False,
-                full_rank_eligible=False,
+                full_rank=False,
                 tail_df=None,
+                most_blocks=1,
             )
         )
     assert block_unscorable.sum() == 0
@@ -4747,10 +4813,10 @@ def test_full_support_electrodes_of_different_channel_counts_share_compiled_e_st
                 validation,
                 parameters,
                 _batch_log_rates(rates, columns),
-                np.array([full_rank, full_rank]),
                 all_full_support=True,
-                full_rank_eligible=full_rank,
+                full_rank=full_rank,
                 tail_df=tail_df,
+                most_blocks=1,
             )
         )
     assert block_unscorable.sum() == 0
@@ -4880,16 +4946,16 @@ def test_local_support_e_step_by_projection_matches_the_woodbury_e_step(mark_sca
         assert _electrode_e_step._cache_size() == 1
         validation, layout = _spike_batch(electrodes, 12)
         batch_ll = []
-        for forms in ([True, True], [True, False]):
+        for full_rank in (True, False):
             block_ll, block_unscorable = jax.device_get(
                 _e_step_batch(
                     validation,
                     parameters,
                     _batch_log_rates(rates, columns),
-                    np.array(forms),
                     all_full_support=False,
-                    full_rank_eligible=True,
+                    full_rank=full_rank,
                     tail_df=None,
+                    most_blocks=1,
                 )
             )
             assert block_unscorable.sum() == 0

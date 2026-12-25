@@ -1127,10 +1127,16 @@ def _initialize_probe_mixture(
         bg_mean = np.zeros(n_channels, dtype=np.float64)
         if not (c_loc == n_channels and np.all(sup_mask)):
             bg_mean = y[0].copy()
+        basis = np.zeros((1, c_loc, rank), dtype=np.float64)
+        if rank == c_loc:
+            # Every direction of the support, with the noise's variance: the
+            # covariance of an empty basis, in the full-rank form that the
+            # other electrodes' mixtures have, so their batch is scored in it.
+            basis[0] = np.eye(c_loc) * sup_mask[0]
         return ProbeMarkMixture(
             weights=np.ones(1, dtype=np.float64),
             means=means,
-            basis=np.zeros((1, c_loc, rank), dtype=np.float64),
+            basis=basis,
             basis_variances=np.ones((1, rank), dtype=np.float64),
             support_indices=sup_idx,
             support_mask=sup_mask,
@@ -2653,16 +2659,18 @@ def _batch_log_rates(cell_rates: jax.Array, columns: jax.Array) -> jax.Array:
     return jnp.log(jnp.transpose(cell_rates[:, columns], (1, 0, 2)))
 
 
-@partial(jax.jit, static_argnames=("all_full_support", "full_rank_eligible", "tail_df"))
+@partial(
+    jax.jit, static_argnames=("all_full_support", "full_rank", "tail_df", "most_blocks")
+)
 def _e_step_batch(
     spikes: _SpikeBatch,
     parameters: _BatchParameters,
     log_rates: jax.Array,
-    full_rank_scoring: jax.Array | np.ndarray,
     *,
     all_full_support: bool,
-    full_rank_eligible: bool,
+    full_rank: bool,
     tail_df: float | None,
+    most_blocks: int,
 ) -> tuple[jax.Array, jax.Array]:
     """Log likelihoods of every block of a batch, in one compiled call.
 
@@ -2677,17 +2685,15 @@ def _e_step_batch(
         float64 mixtures.
     log_rates : jax.Array, shape (n_electrodes, n_cells, n_components)
         From ``_batch_log_rates``.
-    full_rank_scoring : jax.Array or np.ndarray, shape (n_electrodes,)
-        bool, per electrode, ``full_rank`` of ``_electrode_e_step``: each
-        block picks its electrode's density form on the device.
     all_full_support : bool
         As in ``_electrode_e_step``.
-    full_rank_eligible : bool
-        Whether the mixtures can use the full-rank densities
-        (``_full_rank_on_supports``); if not, only the Woodbury form is
-        compiled.
+    full_rank : bool
+        As in ``_batch_e_step_statistics``.
     tail_df : float or None
         As in ``_electrode_e_step``.
+    most_blocks : int
+        Most blocks to score at once (``_filled_chunk_loop``), as far as
+        their workspace fits in ``_E_STEP_CHUNK_ELEMENTS``; a power of two.
 
     Returns
     -------
@@ -2700,39 +2706,55 @@ def _e_step_batch(
         parameters,
         log_rates,
         all_full_support=all_full_support,
-        full_rank=full_rank_eligible,
+        full_rank=full_rank,
     )
+    n_blocks, block, n_channels = spikes.marks.shape
+    n_components, local_width, rank = parameters.basis.shape[1:]
 
-    def one_block(index: jax.Array) -> tuple[jax.Array, jax.Array]:
-        electrode = spikes.block_electrode[index]
-
-        def score(*, use_projection: bool) -> tuple[jax.Array, jax.Array]:
-            _, _, log_likelihood, n_unscorable = _score_block(
-                spikes,
-                terms,
-                index,
-                electrode,
-                all_full_support=all_full_support,
-                full_rank=use_projection,
-                tail_df=tail_df,
-            )
-            return log_likelihood, n_unscorable
-
-        if not full_rank_eligible:
-            return score(use_projection=False)
-        return cast(
-            tuple[jax.Array, jax.Array],
-            jax.lax.cond(
-                full_rank_scoring[electrode],
-                lambda: score(use_projection=True),
-                lambda: score(use_projection=False),
-            ),
+    def compute(index: jax.Array) -> tuple[Any, tuple[()]]:
+        _, _, log_likelihood, n_unscorable = _score_block(
+            spikes,
+            terms,
+            index,
+            spikes.block_electrode[index],
+            all_full_support=all_full_support,
+            full_rank=full_rank,
+            tail_df=tail_df,
         )
+        return (log_likelihood, n_unscorable), ()
 
-    return cast(
-        tuple[jax.Array, jax.Array],
-        _filled_block_loop(one_block, spikes.marks.shape[0], spikes.n_filled),
+    workspace = _scoring_workspace(
+        block, n_channels, n_components, rank if full_rank else local_width + rank
     )
+    outputs, _ = _filled_chunk_loop(
+        compute,
+        lambda nothing, _values, _index: nothing,
+        n_blocks,
+        spikes.n_filled,
+        (),
+        _blocks_at_once(min(most_blocks, n_blocks), workspace),
+    )
+    return cast(tuple[jax.Array, jax.Array], outputs)
+
+
+def _scoring_workspace(
+    block: int, n_channels: int, n_components: int, width: int
+) -> int:
+    """float64 elements that scoring one E-step block takes.
+
+    Every spike's float32 projections on each component's ``width`` basis
+    columns, and its marks.
+    """
+    return -(-block * (n_components * width + 2 * n_channels) // 2)
+
+
+def _blocks_at_once(most: int, workspace: int) -> int:
+    """Blocks, a power of two up to ``most``, whose workspaces fit together.
+
+    A batch's blocks are a multiple of ``_E_STEP_CHUNK`` or a power of two, so
+    it divides them.
+    """
+    return power_of_two_below(min(most, _E_STEP_CHUNK_ELEMENTS // workspace))
 
 
 @jax.jit
@@ -4126,18 +4148,16 @@ def _batch_e_step_statistics(
             ),
         )
 
-    # Float64 elements of one block's workspace, the larger of its scoring
-    # (float32 projections of every spike on each component's basis
-    # columns, and the marks) and its statistics (the weighted
-    # responsibilities and either the deviations and channel-pair products,
-    # with the matrix holding both, or three (block, K, c_loc) deviation
-    # arrays and the parts' scatter products). A chunk of blocks takes as
-    # many workspaces; the batch's blocks are a multiple of 16 or a power of
-    # two, so a power of two up to 16 divides them.
+    # Float64 elements of one block's workspace, the larger of its scoring's
+    # and its statistics' (the weighted responsibilities and either the
+    # deviations and channel-pair products, with the matrix holding both, or
+    # three (block, K, c_loc) deviation arrays and the parts' scatter
+    # products). A chunk of blocks takes as many workspaces.
     local_width, rank = parameters.basis.shape[2:]
-    width = rank if full_rank else local_width + rank
     workspace = max(
-        -(-block * (n_components * width + 2 * n_channels) // 2),
+        _scoring_workspace(
+            block, n_channels, n_components, rank if full_rank else local_width + rank
+        ),
         block * n_components
         + (
             2 * block * (n_channels + len(row))
@@ -4145,9 +4165,7 @@ def _batch_e_step_statistics(
             else 3 * block * n_components * c_loc + splits * n_components * c_loc**2
         ),
     )
-    chunk = power_of_two_below(
-        min(_E_STEP_CHUNK, n_blocks, _E_STEP_CHUNK_ELEMENTS // workspace)
-    )
+    chunk = _blocks_at_once(min(_E_STEP_CHUNK, n_blocks), workspace)
     (log_likelihood, n_unscorable), (counts, mass, scatter) = _filled_chunk_loop(
         compute,
         add,
@@ -5379,11 +5397,13 @@ class _EMRun:
                     batch.validation[0],
                     batch_parameters,
                     _batch_log_rates(val_rates, batch.columns),
-                    # Each block picks its electrode's form on the device.
-                    np.array(full_rank),
                     all_full_support=batch.all_full_support,
-                    full_rank_eligible=batch.full_rank_eligible,
+                    full_rank=all(full_rank),
                     tail_df=batch.tail_df,
+                    # One block's kernels fill a CPU.
+                    most_blocks=(
+                        _E_STEP_CHUNK if _default_device_is_accelerator() else 1
+                    ),
                 )
                 for batch, batch_parameters, full_rank in zip(
                     self.batches,
