@@ -229,9 +229,9 @@ _ACCELERATOR_INITIAL_FITS = 8
 # taken separately and summed (_batch_e_step_statistics): on an A100, 8 parts
 # of 4096-spike blocks ran the products on local supports 2.4-3.4 times faster
 # than one product over the block (supports of 8-32 of 32-128 channels), and
-# 4 or 16 no faster. For 64 components on every channel, they ran the
-# channel-pair product 3.4 times faster on 4 and 8 channels, 2.3 on 16 and 1.1
-# on 32.
+# 4 or 16 no faster. For 64 components on every channel, 8 parts ran the
+# channel-pair product 3.4 times faster than one on 8 channels, 2.3 on 16 and
+# 1.1 on 32.
 _SCATTER_SPLITS = 8
 # Target float64 elements in the (block, n_channel_pairs) outer-product block
 # of the full-support mark M-step (~8 MiB, cache-sized: larger blocks were
@@ -4193,9 +4193,9 @@ def _batch_e_step_statistics(
             dev = (marks[:, support[electrode]] - centre[electrode][None]) * on_support
             shape = (*part, n_components, c_loc)
             weighted = gamma[:, :, None] * dev
-            # Then the weighted deviations' sums, for the new means' offsets,
-            # and the weighted mark sums over every channel, which the
-            # supports do not cover.
+            # After the scatter, the weighted deviations' sums, for the new
+            # means' offsets, and the weighted mark sums over every channel,
+            # which the supports do not cover.
             scatter = (
                 jnp.sum(
                     jnp.einsum(
@@ -4241,8 +4241,9 @@ def _batch_e_step_statistics(
     # responsibilities, and either the deviations and channel-pair products,
     # with the matrix holding both, or three (block, K, c_loc) deviation
     # arrays and the parts' scatter products), or its scoring's where larger
-    # (the channel-pair densities take only the products). A chunk of blocks
-    # takes as many workspaces.
+    # (the channel-pair densities take only the products). The channel pairs'
+    # parts' products are not counted: at most 5% more with 64 components on
+    # up to 32 channels. A chunk of blocks takes as many workspaces.
     workspace = 4 * block * n_components + (
         2 * block * (n_channels + len(row))
         if one_pass
