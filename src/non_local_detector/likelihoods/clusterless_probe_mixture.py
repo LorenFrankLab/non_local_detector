@@ -225,11 +225,13 @@ _POSITION_FREE_ONE_HOT_MOST_CELLS = 4096
 # initial fits took 9.3 s on 55 threads, 6.6 s on 8 and 7.1 s on 16; the
 # gio053 Neuropixels probe's 50 took 19.0, 15.8 and 16.0 s.
 _ACCELERATOR_INITIAL_FITS = 8
-# Most parts of each E-step block's spikes whose float64 scatter products on
-# local supports are taken separately and summed (_batch_e_step_statistics):
-# on an A100, 8 parts of 4096-spike blocks ran them 2.4-3.4 times faster
+# Most parts of each E-step block's spikes whose float64 scatter products are
+# taken separately and summed (_batch_e_step_statistics): on an A100, 8 parts
+# of 4096-spike blocks ran the products on local supports 2.4-3.4 times faster
 # than one product over the block (supports of 8-32 of 32-128 channels), and
-# 4 or 16 no faster.
+# 4 or 16 no faster. For 64 components on every channel, they ran the
+# channel-pair product 3.4 times faster on 4 and 8 channels, 2.3 on 16 and 1.1
+# on 32.
 _SCATTER_SPLITS = 8
 # Target float64 elements in the (block, n_channel_pairs) outer-product block
 # of the full-support mark M-step (~8 MiB, cache-sized: larger blocks were
@@ -4062,8 +4064,8 @@ def _batch_e_step_statistics(
     products on each component's support). Those of full rank are scored by
     the same products (``_pair_density``). Other components take the
     products on their supports about their current means, which the new
-    means differ from by EM's last step, with each block's spikes split into
-    parts whose products are summed after (``_SCATTER_SPLITS``).
+    means differ from by EM's last step. Either way each block's spikes are
+    split into parts whose products are summed after (``_SCATTER_SPLITS``).
 
     Parameters
     ----------
@@ -4112,13 +4114,17 @@ def _batch_e_step_statistics(
     c_loc = support.shape[2]
     one_pass = all_full_support and _one_pass_scatter_fits(n_channels, n_components)
     centre = spikes.pivot.astype(dtype) if one_pass else parameters.means * mask
-    # The support products are split over at most _SCATTER_SPLITS parts of
+    # The scatter products are split over at most _SCATTER_SPLITS parts of
     # each block's spikes, as far as the parts' products, (splits, K, c_loc,
-    # c_loc), fit in the block's deviations, (block, K, c_loc): long blocks
-    # keep the parts that keep an accelerator busy, and short blocks of wide
-    # supports, where the products would be most of the memory, take fewer.
-    # The block is a power of two, so every part has as many spikes.
-    splits = power_of_two_below(min(_SCATTER_SPLITS, block // c_loc))
+    # c_loc) on the supports or (splits, K, pairs) by channel pairs, fit in
+    # the block's deviations, (block, K, c_loc), or channel-pair products,
+    # (block, pairs): long blocks keep the parts that keep an accelerator
+    # busy, and short blocks of wide supports or many components, where the
+    # parts' products would be most of the memory, take fewer. The block is a
+    # power of two, so every part has as many spikes.
+    splits = power_of_two_below(
+        min(_SCATTER_SPLITS, block // (n_components if one_pass else c_loc))
+    )
     # Each channel pair once: the second moments are symmetric.
     row, column = np.triu_indices(n_channels)
     pair = np.zeros((n_channels, n_channels), dtype=np.int32)
@@ -4167,19 +4173,29 @@ def _batch_e_step_statistics(
         gamma = layout.share_left[index][:, None] * resp_left.astype(dtype) + (
             layout.share_right[index][:, None] * resp_right.astype(dtype)
         )
+        # One float64 product per part of the block's spikes (and component,
+        # on the supports), summed after: a GPU runs the parts' products in
+        # parallel.
+        part = (splits, block // splits)
         if one_pass:
             # The mark sums follow from the deviations' sums.
-            scatter: Any = jnp.matmul(gamma.T, products, precision=highest)
+            scatter: Any = jnp.sum(
+                jnp.einsum(
+                    "sbk,sbp->skp",
+                    gamma.reshape(*part, n_components),
+                    products.reshape(*part, products.shape[1]),
+                    precision=highest,
+                ),
+                axis=0,
+            )
         else:
             on_support = mask[electrode][None]
             dev = (marks[:, support[electrode]] - centre[electrode][None]) * on_support
-            shape = (splits, block // splits, n_components, c_loc)
+            shape = (*part, n_components, c_loc)
             weighted = gamma[:, :, None] * dev
-            # One float64 product per part of the block's spikes and
-            # component, summed after: a GPU runs the parts' products in
-            # parallel. Then the weighted deviations' sums, for the new
-            # means' offsets, and the weighted mark sums over every channel,
-            # which the supports do not cover.
+            # Then the weighted deviations' sums, for the new means' offsets,
+            # and the weighted mark sums over every channel, which the
+            # supports do not cover.
             scatter = (
                 jnp.sum(
                     jnp.einsum(
