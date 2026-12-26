@@ -4115,16 +4115,21 @@ def _batch_e_step_statistics(
     one_pass = all_full_support and _one_pass_scatter_fits(n_channels, n_components)
     centre = spikes.pivot.astype(dtype) if one_pass else parameters.means * mask
     # The scatter products are split over at most _SCATTER_SPLITS parts of
-    # each block's spikes, as far as the parts' products, (splits, K, c_loc,
-    # c_loc) on the supports or (splits, K, pairs) by channel pairs, fit in
-    # the block's deviations, (block, K, c_loc), or channel-pair products,
-    # (block, pairs): long blocks keep the parts that keep an accelerator
-    # busy, and short blocks of wide supports or many components, where the
-    # parts' products would be most of the memory, take fewer. The block is a
-    # power of two, so every part has as many spikes.
+    # each block's spikes, and over fewer where the parts' products would take
+    # more memory than their input: (splits, K, pairs) against the block's
+    # channel-pair products, (block, pairs), or (splits, K, c_loc, c_loc)
+    # against its deviations, (block, K, c_loc). The block is a power of two,
+    # so every part has as many spikes.
     splits = power_of_two_below(
         min(_SCATTER_SPLITS, block // (n_components if one_pass else c_loc))
     )
+
+    def sum_over_parts(subscripts: str, left: jax.Array, right: jax.Array) -> jax.Array:
+        # One float64 product per part of the block's spikes, summed after: a
+        # GPU runs the parts' products in parallel.
+        left, right = (x.reshape(splits, -1, *x.shape[1:]) for x in (left, right))
+        return jnp.sum(jnp.einsum(subscripts, left, right, precision=highest), axis=0)
+
     # Each channel pair once: the second moments are symmetric.
     row, column = np.triu_indices(n_channels)
     pair = np.zeros((n_channels, n_channels), dtype=np.int32)
@@ -4173,39 +4178,18 @@ def _batch_e_step_statistics(
         gamma = layout.share_left[index][:, None] * resp_left.astype(dtype) + (
             layout.share_right[index][:, None] * resp_right.astype(dtype)
         )
-        # One float64 product per part of the block's spikes (and component,
-        # on the supports), summed after: a GPU runs the parts' products in
-        # parallel.
-        part = (splits, block // splits)
         if one_pass:
             # The mark sums follow from the deviations' sums.
-            scatter: Any = jnp.sum(
-                jnp.einsum(
-                    "sbk,sbp->skp",
-                    gamma.reshape(*part, n_components),
-                    products.reshape(*part, products.shape[1]),
-                    precision=highest,
-                ),
-                axis=0,
-            )
+            scatter: Any = sum_over_parts("sbk,sbp->skp", gamma, products)
         else:
             on_support = mask[electrode][None]
             dev = (marks[:, support[electrode]] - centre[electrode][None]) * on_support
-            shape = (*part, n_components, c_loc)
             weighted = gamma[:, :, None] * dev
             # After the scatter, the weighted deviations' sums, for the new
             # means' offsets, and the weighted mark sums over every channel,
             # which the supports do not cover.
             scatter = (
-                jnp.sum(
-                    jnp.einsum(
-                        "sbkc,sbkd->skcd",
-                        weighted.reshape(shape),
-                        dev.reshape(shape),
-                        precision=highest,
-                    ),
-                    axis=0,
-                ),
+                sum_over_parts("sbkc,sbkd->skcd", weighted, dev),
                 jnp.sum(weighted, axis=0),
                 jnp.einsum("bk,bc->kc", gamma, marks, precision=highest),
             )
@@ -4242,8 +4226,9 @@ def _batch_e_step_statistics(
     # with the matrix holding both, or three (block, K, c_loc) deviation
     # arrays and the parts' scatter products), or its scoring's where larger
     # (the channel-pair densities take only the products). The channel pairs'
-    # parts' products are not counted: at most 5% more with 64 components on
-    # up to 32 channels. A chunk of blocks takes as many workspaces.
+    # parts' products are not counted: about 5% of a 4096-spike block's
+    # workspace at most, with 64 components on up to 32 channels. A chunk of
+    # blocks takes as many workspaces.
     workspace = 4 * block * n_components + (
         2 * block * (n_channels + len(row))
         if one_pass
