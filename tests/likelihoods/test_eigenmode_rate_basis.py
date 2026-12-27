@@ -599,6 +599,46 @@ def test_probe_mixture_default_smoothness_length(u_arena, kind, expected_length)
         )
 
 
+@pytest.mark.parametrize(
+    ("dimensions", "kwargs", "validates"),
+    [
+        (2, {}, False),
+        (2, {"log_rate_smoothness_length": None}, True),
+        (1, {}, True),
+        (1, {"log_rate_smoothness_length": 10.0}, False),
+        (2, {"em_validation_blocks": 4}, True),
+        (2, {"em_validation_runs": 1}, True),
+        (1, {"em_validation_blocks": 0}, False),
+    ],
+)
+def test_probe_mixture_default_inner_validation(u_arena, dimensions, kwargs, validates):
+    """Inner validation chooses the EM iteration count by default only without
+    a smoothness prior; asking for blocks or runs overrides the default."""
+    time, spike_times, marks = _clusterless_recording(u_arena)
+    position = u_arena["position"][:, :dimensions]
+    environment = (
+        u_arena["environment"]
+        if dimensions == 2
+        else Environment(place_bin_size=5.0).fit_place_grid(position)
+    )
+    diagnostics = fit_clusterless_probe_mixture_encoding_model(
+        time,
+        position,
+        spike_times,
+        marks,
+        environment,
+        n_mark_components=2,
+        covariance_rank=None,
+        n_em_iterations=2,
+        emission_knot_spacing=KNOT_SPACING,
+        disable_progress_bar=True,
+        **kwargs,
+    )["em_diagnostics"]
+    n_runs = kwargs.get("em_validation_runs", 4) if validates else 0
+    assert len(diagnostics["validation_runs"]) == n_runs
+    assert bool(diagnostics["validation_log_likelihood"]) == validates
+
+
 def _two_width_grid():
     """A 2-D grid of 2 cm then 1 cm wide columns, so bin areas are unequal."""
     x_edges = np.r_[np.arange(0.0, 20.0 + 1e-9, 2.0), np.arange(21.0, 30.0 + 1e-9)]

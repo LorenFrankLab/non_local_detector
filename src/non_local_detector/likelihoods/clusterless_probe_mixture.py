@@ -42,7 +42,8 @@ Fitting uses probe-tiled local initialization merged into one whole-shank
 mixture followed by warm-started generalized EM (joint position-mark
 responsibilities, exact monotone factor-analysis mark M-step, and warm-started
 damped Newton GLM rate-map updates on a cached position-cell basis), with
-blocked inner-validation early stopping and exact iteration-0 fallback. At
+optional blocked inner-validation early stopping (the default without a
+smoothness prior) and exact iteration-0 fallback. At
 prediction time, an optional ``max_candidate_components`` approximation
 scores each spike against only the components nearest its peak contact, for
 sub-linear scoring on Neuropixels-scale component counts.
@@ -195,6 +196,10 @@ __all__ = [
 # narrower than most dorsal CA1 place fields, so it damps bin-to-bin jaggedness
 # and leaves the field size to the data.
 DEFAULT_LOG_RATE_SMOOTHNESS_LENGTH = 10.0
+
+# Inner-validation blocks that ``em_validation_blocks="auto"`` uses for fits
+# without a smoothness prior.
+DEFAULT_EM_VALIDATION_BLOCKS = 4
 
 # Spikes processed per block during EM E-steps to bound device workspace.
 _E_STEP_BLOCK = 4096
@@ -6846,7 +6851,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     mark_tol: float = 1e-4,
     mark_random_state: int = 0,
     n_em_iterations: int = 100,
-    em_validation_blocks: int = 4,
+    em_validation_blocks: int | Literal["auto"] = "auto",
     em_validation_runs: int | None = None,
     em_patience: int = 5,
     em_tol: float = 1e-4,
@@ -6968,15 +6973,18 @@ def fit_clusterless_probe_mixture_encoding_model(
     n_em_iterations : int, optional
         Maximum joint generalized-EM iterations after iteration 0, by default
         100. Set 0 for pure two-stage fitting.
-    em_validation_blocks : int, optional
+    em_validation_blocks : int or "auto", optional
         Number of contiguous equal-exposure inner validation blocks used to
-        choose the EM iteration count, by default 4. Each block is scored
-        under the fit to the other blocks with its rate maps clamped at that
-        fit's ``rate_caps``, as prediction clamps them. Set 0 to run directly on
-        all encoding data (useful for matched flat refits), stopping when the
-        training gain per spike falls below ``em_tol``. With 1, or too little
-        exposure to form 2 blocks, there is no inner validation either, and
-        EM runs all ``n_em_iterations`` without early stopping.
+        choose the EM iteration count. Each block is scored under the fit to
+        the other blocks with its rate maps clamped at that fit's
+        ``rate_caps``, as prediction clamps them. "auto" (default) is 0 with a
+        smoothness prior (see ``log_rate_smoothness_length``) and 4 without
+        one, where long EM runs overfit the rate maps; it is also 4 when
+        ``em_validation_runs`` is set. With 0 EM runs directly on all encoding
+        data and stops when the training gain per spike falls below
+        ``em_tol``. With 1, or too little exposure to form 2 blocks, there is
+        no inner validation either, and EM runs all ``n_em_iterations``
+        without early stopping.
     em_validation_runs : int or None, optional
         Experimental. Hold out only the first ``em_validation_runs`` of the
         ``em_validation_blocks`` blocks, one inner-validation fit each, by
@@ -7136,6 +7144,12 @@ def fit_clusterless_probe_mixture_encoding_model(
         "max_local_channels", max_local_channels, allow_none=True
     )
     n_em_iterations = _validate_nonnegative_int("n_em_iterations", n_em_iterations)
+    if isinstance(em_validation_blocks, str) and em_validation_blocks == "auto":
+        em_validation_blocks = (
+            DEFAULT_EM_VALIDATION_BLOCKS
+            if log_rate_smoothness_length is None or em_validation_runs is not None
+            else 0
+        )
     em_validation_blocks = _validate_nonnegative_int(
         "em_validation_blocks", em_validation_blocks
     )
