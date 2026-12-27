@@ -549,6 +549,56 @@ def test_probe_mixture_defaults_to_eigenmodes_and_predicts(u_arena):
         assert np.all(np.isfinite(log_likelihood))
 
 
+@pytest.mark.parametrize(
+    ("kind", "expected_length"),
+    [("2-D", 10.0), ("1-D", None), ("track graph", None)],
+)
+def test_probe_mixture_default_smoothness_length(u_arena, kind, expected_length):
+    """The default fit has a 10-unit smoothness prior in 2-D without a track
+    graph, where it differs from the ridge alone, and the ridge alone elsewhere."""
+    time, spike_times, marks = _clusterless_recording(u_arena)
+    position = u_arena["position"]
+    if kind == "2-D":
+        environment = u_arena["environment"]
+    else:
+        position = position[:, :1]
+        environment = (
+            Environment(place_bin_size=5.0).fit_place_grid(position)
+            if kind == "1-D"
+            else _track_graph_environment()[0]
+        )
+
+    def fit(**kwargs):
+        return fit_clusterless_probe_mixture_encoding_model(
+            time,
+            position,
+            spike_times,
+            marks,
+            environment,
+            n_mark_components=2,
+            covariance_rank=None,
+            n_em_iterations=2,
+            em_validation_blocks=0,
+            emission_knot_spacing=KNOT_SPACING,
+            disable_progress_bar=True,
+            **kwargs,
+        )
+
+    default = fit()
+    explicit = fit(log_rate_smoothness_length=expected_length)
+    assert default["em_diagnostics"]["log_rate_smoothness_length"] == expected_length
+    for default_map, explicit_map in zip(
+        default["log_rate_maps"], explicit["log_rate_maps"], strict=True
+    ):
+        np.testing.assert_array_equal(default_map, explicit_map)
+    if expected_length is not None:
+        ridge = fit(log_rate_smoothness_length=None)
+        assert ridge["em_diagnostics"]["log_rate_smoothness_length"] is None
+        assert not np.array_equal(
+            default["log_rate_maps"][0], ridge["log_rate_maps"][0]
+        )
+
+
 def _two_width_grid():
     """A 2-D grid of 2 cm then 1 cm wide columns, so bin areas are unequal."""
     x_edges = np.r_[np.arange(0.0, 20.0 + 1e-9, 2.0), np.arange(21.0, 30.0 + 1e-9)]

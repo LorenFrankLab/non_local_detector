@@ -169,6 +169,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     default_rate_map_basis,
     fit_prepared_rate_maps,
     glm_rates,
+    is_open_field,
     pad_rate_caps,
     prepare_rate_map_basis,
     rate_map_design,
@@ -187,6 +188,13 @@ __all__ = [
     "fit_clusterless_probe_mixture_encoding_model",
     "predict_clusterless_probe_mixture_log_likelihood",
 ]
+
+# ``log_rate_smoothness_length="auto"`` in 2-D or more without a track graph, in
+# position units (10 cm for positions in cm). It is a weakly informative choice:
+# maps drawn from the prior alone in a 100 cm box have fields about 6-21 cm wide,
+# narrower than most dorsal CA1 place fields, so it damps bin-to-bin jaggedness
+# and leaves the field size to the data.
+DEFAULT_LOG_RATE_SMOOTHNESS_LENGTH = 10.0
 
 # Spikes processed per block during EM E-steps to bound device workspace.
 _E_STEP_BLOCK = 4096
@@ -6846,7 +6854,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     em_acceleration: str | None = None,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
-    log_rate_smoothness_length: float | Literal["reml"] | None = None,
+    log_rate_smoothness_length: float | Literal["reml", "auto"] | None = "auto",
     log_rate_smoothness_std: float | None = None,
     rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
@@ -7002,19 +7010,22 @@ def fit_clusterless_probe_mixture_encoding_model(
     log_rate_prior_std : float, optional
         Prior SD (nats) of each component's log-rate deviation from baseline,
         by default ``GLM_LOG_RATE_PRIOR_STD``.
-    log_rate_smoothness_length : float, optional
+    log_rate_smoothness_length : float, "reml", "auto" or None, optional
         Length scale ``ell``, in position units, of a Whittle-Matern smoothness
         prior on each component's log-rate map, added to the ridge the fit uses
-        without it, by default None (the ridge alone). The ridge, set by
+        without it; None is the ridge alone. By default ``"auto"``: ``10.0`` in
+        2-D or more without a track graph, None on a track graph or in 1-D. The
+        default assumes positions in cm; pass the length yourself for other
+        units (``0.1`` for 10 cm in metres). The value used is recorded in
+        ``em_diagnostics["log_rate_smoothness_length"]``. The ridge, set by
         ``log_rate_prior_std``, pulls a map toward its baseline where no data
         constrain it; the Whittle-Matern term, with marginal SD
         ``log_rate_smoothness_std`` far from walls, correlates the log-rate over
         about ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8
         ``ell`` in 2-D); see
         :mod:`~non_local_detector.likelihoods.rate_map_prior`. ``ell`` is in
-        the units of the position data. About 10 cm (``10.0`` for positions in
-        cm, ``0.1`` in metres) is a reasonable starting value on 2-D
-        environments with sparse coverage.
+        the units of the position data; larger values are more restrictive,
+        shrinking small, sparsely sampled fields the most.
         Every EM refit of the rate maps uses it and the EM objective
         subtracts it. ``"reml"`` selects ``ell`` and ``log_rate_smoothness_std`` together by
         restricted maximum likelihood, pooled over components, with
@@ -7108,6 +7119,13 @@ def fit_clusterless_probe_mixture_encoding_model(
         "covariance_rank", covariance_rank, allow_none=True
     )
     tail_df = _validate_tail_df(tail_df)
+    if (
+        isinstance(log_rate_smoothness_length, str)
+        and log_rate_smoothness_length == "auto"
+    ):
+        log_rate_smoothness_length = (
+            DEFAULT_LOG_RATE_SMOOTHNESS_LENGTH if is_open_field(environment) else None
+        )
     rate_map_prior.validate_penalty_options(
         None,
         log_rate_smoothness_length,
@@ -7488,6 +7506,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         "train_log_likelihood": [float(v) for v in full_run.train_log_likelihood],
         "validation_log_likelihood": [float(v) for v in validation_trace],
         "acceleration": em_acceleration,
+        "log_rate_smoothness_length": log_rate_smoothness_length,
         "n_map_evaluations": int(full_run.n_map_evaluations),
         "train_seconds": train_seconds,
         "validation_seconds": validation_seconds,
