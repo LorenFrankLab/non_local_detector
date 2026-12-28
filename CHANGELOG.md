@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Probe mixture: no inner validation by default with a smoothness prior
+
+- **Changed (alters results):** `clusterless_probe_mixture`'s `em_validation_blocks` defaults to `"auto"` instead of `4`: `0` with a smoothness prior, which is the default in 2-D without a track graph, and `4` as before without one (on a track graph, in 1-D, or with `log_rate_smoothness_length=None`). With `0` EM runs once, on all the training data, until the training gain per spike falls below `em_tol` or `n_em_iterations` is reached. Pass `em_validation_blocks=4` for the previous fit; setting `em_validation_runs` also keeps the 4 blocks.
+  - Without a smoothness prior the validation stays, because long EM runs then overfit the rate maps in poorly visited bins.
+  - Fitted encoding models decode as before.
+- Speed: the validation fits four more models. In 17 of 23 fits of eight animals' hippocampal recordings (10 cm prior, 64 components, one seed) it chose the full 100 iterations, so the model is the same without it, and the fit took 1.5 to 5 times as long with it (median 3.1; one timing each, on shared A100s).
+- **The cost:** in the other six fits validation stopped after 22 to 85 iterations. Without it the held-out whole-detector score was higher in four and lower in two, and the share of running time decoded within 20 cm of the animal was higher in two, lower in three and unclear in one. One probe recording (21 shanks, 100 µV threshold) decoded worse without validation: 1.6 points less running time within 20 cm of the animal [0.8, 2.4] over three folds (median error 19.6 → 33.5 cm in one of them), although its likelihood scores rose. This was more than the 1 point allowed beforehand.
+- None of the 23 fits reached `em_tol` within 100 iterations, so `n_em_iterations` is what usually ends a fit.
+
 ### Probe mixture: a 10 cm smoothness prior by default in 2-D
 
 - **Changed (alters results):** `clusterless_probe_mixture`'s `log_rate_smoothness_length` defaults to `"auto"` instead of `None`: `10.0` position units in 2-D or more without a track graph, and `None` (the ridge alone, as before) on a track graph or in 1-D. Pass `log_rate_smoothness_length=None` for the previous fit. The default assumes positions in cm; for other units pass the length yourself (`0.1` for 10 cm in metres).
@@ -21,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   | Whole detector (nats/s) | −7.2 [−9.5, −5.0] | 3 / 4 / 6 | −19.1 [−20.4, −17.9] | 0 / 0 / 13 |
 
 - **The cost:** the whole-detector loss is on population bursts (bins with at least 3 times the mean spike count: −21.3 nats/s, lower in 12 of 13); on the other bins the prior scores higher (+14.1, 12 of 13). In the six combinations not chosen for a loss the whole detector gains 3.6 [+1.3, +6.1]. Whether bursts are decoded worse was not measured.
-- Not tested: open fields and more than one seed. These fits had no inner validation, which stays on by default; an earlier comparison with it on (60 pairs of fits from seven animals, before the rate cap) also favoured the prior at the animal's position (60 of 60) and in median decoding error while running (53 of 60).
+- Not tested: open fields and more than one seed. These fits had no inner validation; an earlier comparison with it on (60 pairs of fits from seven animals, before the rate cap) also favoured the prior at the animal's position (60 of 60) and in median decoding error while running (53 of 60).
 
 ### Probe mixture: faster EM on an accelerator
 
