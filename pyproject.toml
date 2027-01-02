@@ -238,6 +238,9 @@ filterwarnings = [
     # category is named by its base class: older pyparsing releases have
     # no pyparsing.warnings module to import.
     "ignore:'\\w+' deprecated - use '\\w+':DeprecationWarning",
+    # SciPy 1.18.1's linalg.norm, which its trust-region optimizers call, uses
+    # numpy.isfortran, deprecated in NumPy 2.6.
+    "ignore:numpy.isfortran is deprecated:DeprecationWarning:scipy.linalg._misc",
 ]
 # Per-test limit from pytest-timeout (in the test dependency group), locally and in CI.
 timeout = 900

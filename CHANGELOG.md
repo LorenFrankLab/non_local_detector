@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The cost:** the whole-detector loss is on population bursts (bins with at least 3 times the mean spike count: −21.3 nats/s, lower in 12 of 13); on the other bins the prior scores higher (+14.1, 12 of 13). In the six combinations not chosen for a loss the whole detector gains 3.6 [+1.3, +6.1]. Whether bursts are decoded worse was not measured.
 - Not tested: open fields and more than one seed. These fits had no inner validation; an earlier comparison with it on (60 pairs of fits from seven animals, before the rate cap) also favoured the prior at the animal's position (60 of 60) and in median decoding error while running (53 of 60).
 
+### NumPy 2.6: no `np.append` warnings
+
+- **Fixed:** with NumPy 2.6, fitting or decoding with a 1-D kernel density estimate and a softmax of `float32` values gave a `FutureWarning`, because a later NumPy release will change the data type that `np.append` returns there. The two calls now state the type. Results are unchanged.
+
 ### Probe mixture: faster EM on an accelerator
 
 - **Changed:** on an accelerator, the inner-validation E-step scores up to 16 blocks of 4,096 spikes at once, as the training E-step does, instead of one. Fits with heavy tails (`tail_df`) still take one: chunks were no faster and took longer to compile. On every device it now scores a whole batch of electrodes by one density form.
