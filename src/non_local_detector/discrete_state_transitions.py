@@ -91,7 +91,7 @@ def centered_softmax_forward(y: np.ndarray) -> np.ndarray:
     True
     """
     if y.ndim == 1:
-        y = np.append(y, 0)
+        y = np.append(y, np.zeros(1))
     else:
         y = np.column_stack((y, np.zeros((y.shape[0],))))
 
