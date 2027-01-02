@@ -1913,7 +1913,7 @@ class _GroupTiles:
                 jnp.asarray(
                     np.repeat(
                         np.arange(count.size + 1, dtype=np.int32),
-                        np.append(count, padding),
+                        np.append(count, np.int32(padding)),
                     )
                 ),
                 jnp.asarray(start),
