@@ -197,8 +197,8 @@ __all__ = [
 # and leaves the field size to the data.
 DEFAULT_LOG_RATE_SMOOTHNESS_LENGTH = 10.0
 
-# Inner-validation blocks that ``em_validation_blocks="auto"`` uses for fits
-# without a smoothness prior.
+# Inner-validation blocks that ``em_validation_blocks="auto"`` uses for fits in
+# 2-D or more, without a track graph, whose smoothness prior is turned off.
 DEFAULT_EM_VALIDATION_BLOCKS = 4
 
 # Spikes processed per block during EM E-steps to bound device workspace.
@@ -6977,9 +6977,10 @@ def fit_clusterless_probe_mixture_encoding_model(
         Number of contiguous equal-exposure inner validation blocks used to
         choose the EM iteration count. Each block is scored under the fit to
         the other blocks with its rate maps clamped at that fit's
-        ``rate_caps``, as prediction clamps them. "auto" (default) is 0 with a
-        smoothness prior (see ``log_rate_smoothness_length``) and 4 without
-        one, where long EM runs overfit the rate maps; it is also 4 when
+        ``rate_caps``, as prediction clamps them. "auto" (default) is 0,
+        except that it is 4 in 2-D or more without a track graph if the
+        smoothness prior is turned off (``log_rate_smoothness_length=None``),
+        because long EM runs then overfit the rate maps, and 4 whenever
         ``em_validation_runs`` is set. With 0 EM runs directly on all encoding
         data and stops when the training gain per spike falls below
         ``em_tol``. With 1, or too little exposure to form 2 blocks, there is
@@ -7145,9 +7146,10 @@ def fit_clusterless_probe_mixture_encoding_model(
     )
     n_em_iterations = _validate_nonnegative_int("n_em_iterations", n_em_iterations)
     if isinstance(em_validation_blocks, str) and em_validation_blocks == "auto":
+        may_overfit = log_rate_smoothness_length is None and is_open_field(environment)
         em_validation_blocks = (
             DEFAULT_EM_VALIDATION_BLOCKS
-            if log_rate_smoothness_length is None or em_validation_runs is not None
+            if may_overfit or em_validation_runs is not None
             else 0
         )
     em_validation_blocks = _validate_nonnegative_int(

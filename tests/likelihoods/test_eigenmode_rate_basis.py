@@ -549,6 +549,18 @@ def test_probe_mixture_defaults_to_eigenmodes_and_predicts(u_arena):
         assert np.all(np.isfinite(log_likelihood))
 
 
+def _environment_of_kind(u_arena, kind):
+    """The fitted environment and the positions for a "2-D", "1-D" or "track
+    graph" fit of the same recording."""
+    position = u_arena["position"]
+    if kind == "2-D":
+        return u_arena["environment"], position
+    position = position[:, :1]
+    if kind == "1-D":
+        return Environment(place_bin_size=5.0).fit_place_grid(position), position
+    return _track_graph_environment()[0], position
+
+
 @pytest.mark.parametrize(
     ("kind", "expected_length"),
     [("2-D", 10.0), ("1-D", None), ("track graph", None)],
@@ -557,16 +569,7 @@ def test_probe_mixture_default_smoothness_length(u_arena, kind, expected_length)
     """The default fit has a 10-unit smoothness prior in 2-D without a track
     graph, where it differs from the ridge alone, and the ridge alone elsewhere."""
     time, spike_times, marks = _clusterless_recording(u_arena)
-    position = u_arena["position"]
-    if kind == "2-D":
-        environment = u_arena["environment"]
-    else:
-        position = position[:, :1]
-        environment = (
-            Environment(place_bin_size=5.0).fit_place_grid(position)
-            if kind == "1-D"
-            else _track_graph_environment()[0]
-        )
+    environment, position = _environment_of_kind(u_arena, kind)
 
     def fit(**kwargs):
         return fit_clusterless_probe_mixture_encoding_model(
@@ -600,27 +603,26 @@ def test_probe_mixture_default_smoothness_length(u_arena, kind, expected_length)
 
 
 @pytest.mark.parametrize(
-    ("dimensions", "kwargs", "validates"),
+    ("kind", "kwargs", "validates"),
     [
-        (2, {}, False),
-        (2, {"log_rate_smoothness_length": None}, True),
-        (1, {}, True),
-        (1, {"log_rate_smoothness_length": 10.0}, False),
-        (2, {"em_validation_blocks": 4}, True),
-        (2, {"em_validation_runs": 1}, True),
-        (1, {"em_validation_blocks": 0}, False),
+        ("2-D", {}, False),
+        ("2-D", {"log_rate_smoothness_length": None}, True),
+        ("2-D", {"log_rate_smoothness_length": None, "em_validation_blocks": 0}, False),
+        ("2-D", {"em_validation_blocks": 4}, True),
+        ("2-D", {"em_validation_runs": 1}, True),
+        ("1-D", {}, False),
+        ("1-D", {"log_rate_smoothness_length": 10.0}, False),
+        ("1-D", {"em_validation_blocks": 4}, True),
+        ("1-D", {"em_validation_runs": 1}, True),
+        ("track graph", {}, False),
     ],
 )
-def test_probe_mixture_default_inner_validation(u_arena, dimensions, kwargs, validates):
-    """Inner validation chooses the EM iteration count by default only without
-    a smoothness prior; asking for blocks or runs overrides the default."""
+def test_probe_mixture_default_inner_validation(u_arena, kind, kwargs, validates):
+    """Inner validation chooses the EM iteration count by default only in 2-D
+    without a track graph when the smoothness prior is turned off; asking for
+    blocks or runs overrides the default."""
     time, spike_times, marks = _clusterless_recording(u_arena)
-    position = u_arena["position"][:, :dimensions]
-    environment = (
-        u_arena["environment"]
-        if dimensions == 2
-        else Environment(place_bin_size=5.0).fit_place_grid(position)
-    )
+    environment, position = _environment_of_kind(u_arena, kind)
     diagnostics = fit_clusterless_probe_mixture_encoding_model(
         time,
         position,
